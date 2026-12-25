@@ -2,6 +2,9 @@
 //
 //   Spotify:     global keybinds for toggle, play, stop, next and previous, with
 //                an overlay that shows the song. Only controls the Spotify app.
+//   Mixer:       hold a key to see every app that makes sound at the top of the
+//                screen. Point at one, or tap Ctrl to go to the next one, and
+//                scroll to change its volume.
 //   Screenshots: saves every screenshot you make as a PNG, with a notification.
 //
 // Everything you choose is saved in C:\ctools\settings.ini.
@@ -27,7 +30,12 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <gdiplus.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <audiopolicy.h>
+#include <atomic>
 #include <initializer_list>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -45,8 +53,10 @@ constexpr UINT_PTR TIMER_ID   = 1; // waits until Ctrl/Shift/Alt are released
 constexpr UINT_PTR OPEN_TIMER = 2; // runs while Spotify is starting
 
 constexpr UINT_PTR OVERLAY_TIMER = 3; // hides the overlay again
+constexpr UINT_PTR MIXER_TIMER = 4;   // runs while you hold the mixer key
 constexpr UINT WM_SONG = WM_APP + 3;       // the reader thread has new song info
 constexpr UINT WM_SAVED = WM_APP + 4;      // the screenshot thread saved a file
+constexpr UINT WM_MIXER = WM_APP + 6;      // the mixer thread has new volumes
 constexpr UINT WM_NEW_CONFIG = WM_APP + 5; // tells that thread about new settings
 
 constexpr int ID_SAVE     = IDOK;     // Enter presses this button
@@ -63,6 +73,7 @@ struct Settings {
     bool startup = true;       // start with Windows
     bool spotify = true;       // the Spotify keybinds
     bool overlay = true;       // show the song after using one
+    bool mixer = true;         // the volume mixer
     bool screenshots = true;   // save screenshots
     bool notify = true;        // show a notification for each one
     std::wstring folder = L"D:\\Screenshots";
@@ -71,7 +82,7 @@ Settings g_settings;
 
 // ---------- the actions ----------
 
-enum class Command { Toggle, Play, Stop, Next, Previous };
+enum class Command { Toggle, Play, Stop, Next, Previous, Mixer };
 
 struct Action {
     const wchar_t* label;        // text in the settings window
@@ -89,8 +100,19 @@ Action g_actions[] = {
     {L"Stop",           L"Stop",     Command::Stop,     0, 0, nullptr, 0}, // pauses
     {L"Next track",     L"Next",     Command::Next,     0, 0, nullptr, 0},
     {L"Previous track", L"Previous", Command::Previous, 0, 0, nullptr, 0},
+    {L"Volume mixer",   L"Key",      Command::Mixer,    0, 0, nullptr, 0},
 };
 constexpr int ACTION_COUNT = ARRAYSIZE(g_actions);
+constexpr int MIXER_ACTION = ACTION_COUNT - 1; // the ones before it are for Spotify
+
+bool isTurnedOn(int action, const Settings& settings) {
+    return action == MIXER_ACTION ? settings.mixer : settings.spotify;
+}
+
+// In which part of settings.ini its keybind is.
+const wchar_t* sectionOf(const Action& action) {
+    return action.command == Command::Mixer ? L"Mixer" : L"Spotify";
+}
 
 HWND g_window = nullptr;
 HHOOK g_mouseHook = nullptr;           // only set while a mouse button is in use
@@ -116,6 +138,7 @@ void loadSettings() {
     g_settings.startup     = readNumber(L"General", L"Startup", 1) != 0;
     g_settings.spotify     = readNumber(L"Spotify", L"Enabled", 1) != 0;
     g_settings.overlay     = readNumber(L"Spotify", L"Overlay", 1) != 0;
+    g_settings.mixer       = readNumber(L"Mixer", L"Enabled", 1) != 0;
     g_settings.screenshots = readNumber(L"Screenshots", L"Enabled", 1) != 0;
     g_settings.notify      = readNumber(L"Screenshots", L"Notification", 1) != 0;
 
@@ -125,7 +148,7 @@ void loadSettings() {
     g_settings.folder = folder;
 
     for (Action& action : g_actions) {
-        action.keybind = static_cast<WORD>(readNumber(L"Spotify", action.settingName, 0));
+        action.keybind = static_cast<WORD>(readNumber(sectionOf(action), action.settingName, 0));
     }
 }
 
@@ -148,8 +171,9 @@ bool writeSettings() {
     ok = writeText(L"Spotify", L"Enabled", yesNo(g_settings.spotify)) && ok;
     ok = writeText(L"Spotify", L"Overlay", yesNo(g_settings.overlay)) && ok;
     for (const Action& action : g_actions) {
-        ok = writeText(L"Spotify", action.settingName, std::to_wstring(action.keybind)) && ok;
+        ok = writeText(sectionOf(action), action.settingName, std::to_wstring(action.keybind)) && ok;
     }
+    ok = writeText(L"Mixer", L"Enabled", yesNo(g_settings.mixer)) && ok;
     ok = writeText(L"Screenshots", L"Enabled", yesNo(g_settings.screenshots)) && ok;
     ok = writeText(L"Screenshots", L"Notification", yesNo(g_settings.notify)) && ok;
     ok = writeText(L"Screenshots", L"Folder", g_settings.folder) && ok;
@@ -227,11 +251,19 @@ BYTE heldModifiers() {
     return flags;
 }
 
-LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam) {
-    static bool swallowed[256] = {}; // buttons whose "down" we kept for ourselves
+bool g_swallowed[256] = {}; // mouse buttons we kept for ourselves and that are still down
 
+// These are in the mixer section. They return true if the mouse event was for the
+// mixer, so that other programs shouldn't get it.
+bool mixerWheel(int delta);
+bool mixerMove(POINT to);
+
+LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam) {
     if (code == HC_ACTION) {
         const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        if (wParam == WM_MOUSEWHEEL && mixerWheel(static_cast<short>(HIWORD(info->mouseData)))) return 1;
+        if (wParam == WM_MOUSEMOVE && mixerMove(info->pt)) return 1;
+
         BYTE sideButton = HIWORD(info->mouseData) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2;
         BYTE button = 0;
         bool down = false;
@@ -246,12 +278,12 @@ LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam) {
             WORD pressed = MAKEWORD(button, heldModifiers());
             for (int i = 0; i < ACTION_COUNT; i++) {
                 if (g_mouseBinds[i] != pressed) continue;
-                swallowed[button] = true;
+                g_swallowed[button] = true;
                 PostMessageW(g_window, WM_HOTKEY, i, 0); // same route as a keyboard keybind
                 return 1; // other programs don't get this click
             }
-        } else if (button != 0 && swallowed[button]) {
-            swallowed[button] = false;
+        } else if (button != 0 && g_swallowed[button]) {
+            g_swallowed[button] = false;
             return 1; // hide the matching "up" as well
         }
     }
@@ -260,15 +292,24 @@ LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam) {
 
 // ---------- the keybinds themselves ----------
 
+bool startMouseHook() {
+    if (!g_mouseHook) {
+        g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, mouseHook, GetModuleHandleW(nullptr), 0);
+    }
+    return g_mouseHook != nullptr;
+}
+
+void stopMouseHook() {
+    if (g_mouseHook) UnhookWindowsHookEx(g_mouseHook);
+    g_mouseHook = nullptr;
+}
+
 void unregisterAll() {
     for (int i = 0; i < ACTION_COUNT; i++) {
         UnregisterHotKey(g_window, i);
         g_mouseBinds[i] = 0;
     }
-    if (g_mouseHook) {
-        UnhookWindowsHookEx(g_mouseHook);
-        g_mouseHook = nullptr;
-    }
+    stopMouseHook();
 }
 
 // Returns the index of the first keybind that another program already uses,
@@ -279,11 +320,7 @@ int registerAll(const WORD (&keybinds)[ACTION_COUNT]) {
         if (keybinds[i] == 0) continue; // no keybind for this action
 
         if (isMouseButton(LOBYTE(keybinds[i]))) {
-            if (!g_mouseHook) {
-                g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, mouseHook,
-                                                GetModuleHandleW(nullptr), 0);
-            }
-            if (!g_mouseHook) {
+            if (!startMouseHook()) {
                 unregisterAll();
                 return i;
             }
@@ -308,7 +345,9 @@ int registerAll(const WORD (&keybinds)[ACTION_COUNT]) {
 
 int registerCurrent() {
     WORD keybinds[ACTION_COUNT];
-    for (int i = 0; i < ACTION_COUNT; i++) keybinds[i] = g_actions[i].keybind;
+    for (int i = 0; i < ACTION_COUNT; i++) {
+        keybinds[i] = isTurnedOn(i, g_settings) ? g_actions[i].keybind : 0;
+    }
     return registerAll(keybinds);
 }
 
@@ -333,23 +372,26 @@ bool modifierHeld() { return heldModifiers() != 0; }
 // A real media key goes to whichever player Windows picks, which can be YouTube.
 // So we look up Spotify's own window and send the command only there.
 
-bool belongsToSpotify(HWND window) {
-    DWORD processId = 0;
-    GetWindowThreadProcessId(window, &processId);
+// The full path of the exe of a program, or an empty text if Windows won't say.
+std::wstring programPath(DWORD processId) {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
-    if (!process) return false;
-
+    if (!process) return L"";
     wchar_t path[1024] = L"";
     DWORD size = ARRAYSIZE(path);
     bool ok = QueryFullProcessImageNameW(process, 0, path, &size) != 0;
     CloseHandle(process);
-    if (!ok) return false;
+    return ok ? path : L"";
+}
 
-    const wchar_t* name = path; // the part after the last backslash
-    for (const wchar_t* c = path; *c; c++) {
-        if (*c == L'\\') name = c + 1;
-    }
-    return lstrcmpiW(name, L"Spotify.exe") == 0;
+std::wstring fileName(const std::wstring& path) { // the part after the last backslash
+    size_t slash = path.rfind(L'\\');
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+bool belongsToSpotify(HWND window) {
+    DWORD processId = 0;
+    GetWindowThreadProcessId(window, &processId);
+    return lstrcmpiW(fileName(programPath(processId)).c_str(), L"Spotify.exe") == 0;
 }
 
 struct SpotifyWindows { HWND visible; HWND hidden; };
@@ -652,44 +694,53 @@ void drawOverlay(HDC dc) {
     drawText(dc, small_, grey, time, {left, 72, right, 92}, DT_RIGHT);
 }
 
+// Draws on a hidden picture first and copies it in one go: no flicker.
+void paintWindow(HWND window, int width, int height, void (*draw)(HDC)) {
+    PAINTSTRUCT paint;
+    HDC screen = BeginPaint(window, &paint);
+    HDC memory = CreateCompatibleDC(screen);
+    HBITMAP picture = CreateCompatibleBitmap(screen, width, height);
+    HGDIOBJ oldPicture = SelectObject(memory, picture);
+    HGDIOBJ oldFont = GetCurrentObject(memory, OBJ_FONT);
+    draw(memory);
+    BitBlt(screen, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+    SelectObject(memory, oldFont);
+    SelectObject(memory, oldPicture);
+    DeleteObject(picture);
+    DeleteDC(memory);
+    EndPaint(window, &paint);
+}
+
 LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_ERASEBKGND) return 1; // we draw everything ourselves
     if (message == WM_PAINT) {
-        PAINTSTRUCT paint;
-        HDC screen = BeginPaint(window, &paint);
-        // Draw on a hidden picture first and copy it in one go: no flicker.
-        HDC memory = CreateCompatibleDC(screen);
-        HBITMAP picture = CreateCompatibleBitmap(screen, OVERLAY_WIDTH, OVERLAY_HEIGHT);
-        HGDIOBJ oldPicture = SelectObject(memory, picture);
-        HGDIOBJ oldFont = GetCurrentObject(memory, OBJ_FONT);
-        drawOverlay(memory);
-        BitBlt(screen, 0, 0, OVERLAY_WIDTH, OVERLAY_HEIGHT, memory, 0, 0, SRCCOPY);
-        SelectObject(memory, oldFont);
-        SelectObject(memory, oldPicture);
-        DeleteObject(picture);
-        DeleteDC(memory);
-        EndPaint(window, &paint);
+        paintWindow(window, OVERLAY_WIDTH, OVERLAY_HEIGHT, drawOverlay);
         return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-void createOverlay(HINSTANCE instance) {
+// A window on top of everything, for the song overlay and the volume mixer.
+HWND createTopWindow(HINSTANCE instance, const wchar_t* name, WNDPROC procedure, int width, int height) {
     WNDCLASSW windowClass = {};
-    windowClass.lpfnWndProc = overlayProc;
+    windowClass.lpfnWndProc = procedure;
     windowClass.hInstance = instance;
-    windowClass.lpszClassName = L"CToolsOverlay";
+    windowClass.lpszClassName = name;
     RegisterClassW(&windowClass);
 
     // TOPMOST: above other windows. NOACTIVATE: never takes the focus from your
     // game. LAYERED + TRANSPARENT: see-through, and clicks go through it.
     // TOOLWINDOW: not in the taskbar or Alt+Tab.
-    g_overlay = CreateWindowExW(
+    HWND window = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
-        windowClass.lpszClassName, L"", WS_POPUP, 0, 0, OVERLAY_WIDTH, OVERLAY_HEIGHT,
-        nullptr, nullptr, instance, nullptr);
+        name, L"", WS_POPUP, 0, 0, width, height, nullptr, nullptr, instance, nullptr);
+    if (window) SetLayeredWindowAttributes(window, 0, 235, LWA_ALPHA); // 255 = not see-through
+    return window;
+}
+
+void createOverlay(HINSTANCE instance) {
+    g_overlay = createTopWindow(instance, L"CToolsOverlay", overlayProc, OVERLAY_WIDTH, OVERLAY_HEIGHT);
     if (!g_overlay) return;
-    SetLayeredWindowAttributes(g_overlay, 0, 235, LWA_ALPHA); // 255 = not see-through
     SetWindowRgn(g_overlay, CreateRoundRectRgn(0, 0, OVERLAY_WIDTH + 1, OVERLAY_HEIGHT + 1, 16, 16), FALSE);
 
     g_wantSong = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -739,6 +790,458 @@ void songArrived(const Song& song) {
                  monitor.rcMonitor.left + OVERLAY_MARGIN, monitor.rcMonitor.top + OVERLAY_MARGIN,
                  0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_overlay, nullptr, FALSE);
+}
+
+// ---------- volume mixer: talking to Windows ----------
+
+// Windows gives every program its own volume (you see them in the volume mixer).
+// We reach them with "COM" objects. That can take a few milliseconds, so it runs
+// on its own thread and the mouse stays smooth.
+
+const GUID ID_DEVICE_ENUMERATOR       = {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}};
+const GUID IID_DEVICE_ENUMERATOR      = {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}};
+const GUID IID_AUDIO_SESSION_MANAGER2 = {0x77AA99A0, 0x1BD6, 0x484F, {0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F}};
+const GUID IID_AUDIO_SESSION_CONTROL2 = {0xBFB7FF88, 0x7239, 0x4FC9, {0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D}};
+const GUID IID_SIMPLE_AUDIO_VOLUME    = {0x87CE5498, 0x68D6, 0x44E5, {0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8}};
+const GUID IID_AUDIO_METER            = {0xC02216F6, 0x8C67, 0x4B5B, {0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64}};
+
+// Tells how loud something is. g++ doesn't have the full definition of Windows'
+// IAudioMeterInformation, so this is the part of it that we use.
+struct AudioMeter : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetPeakValue(float* peak) = 0;
+};
+
+// Owns a COM object of type T and releases it automatically.
+template <typename T>
+struct Com {
+    T* pointer = nullptr;
+    Com() = default;
+    Com(const Com&) = delete;
+    Com& operator=(const Com&) = delete;
+    ~Com() { if (pointer) pointer->Release(); }
+    T* operator->() const { return pointer; }
+    void** any() { return reinterpret_cast<void**>(&pointer); }
+};
+
+struct MixerApp {
+    std::wstring key;    // the path of its exe
+    std::wstring name;
+    HICON icon = nullptr;
+    float volume = 1;    // 0 to 1
+    bool audible = false;
+};
+
+struct VolumeChange {
+    std::wstring key;
+    float volume;
+};
+
+struct MixerSnapshot {
+    int changesDone = 0; // how many of your changes these volumes include
+    std::vector<MixerApp> apps;
+};
+
+std::atomic<bool> g_mixerOpen{false};
+HANDLE g_mixerWork = nullptr;           // "on" when the thread has something to do
+SRWLOCK g_mixerLock = SRWLOCK_INIT;     // protects the two below
+std::vector<VolumeChange> g_volumeChanges;
+int g_changesMade = 0;
+
+// From version.dll, for reading the name that is stored in an exe.
+DWORD (WINAPI* versionSize)(const wchar_t*, DWORD*);
+BOOL (WINAPI* versionRead)(const wchar_t*, DWORD, DWORD, void*);
+BOOL (WINAPI* versionFind)(const void*, const wchar_t*, void**, UINT*);
+
+bool loadVersionFunctions() {
+    HMODULE library = LoadLibraryW(L"version.dll");
+    return library &&
+           loadFunction(library, "GetFileVersionInfoSizeW", versionSize) &&
+           loadFunction(library, "GetFileVersionInfoW", versionRead) &&
+           loadFunction(library, "VerQueryValueW", versionFind);
+}
+
+// "Google Chrome" instead of "chrome.exe", if the exe tells us.
+std::wstring programName(const std::wstring& path) {
+    DWORD unused = 0;
+    static bool ready = loadVersionFunctions();
+    DWORD size = ready ? versionSize(path.c_str(), &unused) : 0;
+    std::vector<BYTE> data(size);
+    if (size > 0 && versionRead(path.c_str(), 0, size, data.data())) {
+        void* found = nullptr;
+        UINT length = 0;
+        if (versionFind(data.data(), L"\\VarFileInfo\\Translation", &found, &length) && length >= 4) {
+            const WORD* language = static_cast<const WORD*>(found);
+            wchar_t query[64];
+            wsprintfW(query, L"\\StringFileInfo\\%04x%04x\\FileDescription", language[0], language[1]);
+            if (versionFind(data.data(), query, &found, &length) && length > 1) {
+                return static_cast<const wchar_t*>(found);
+            }
+        }
+    }
+    std::wstring name = fileName(path);
+    size_t dot = name.rfind(L'.');
+    return dot == std::wstring::npos ? name : name.substr(0, dot);
+}
+
+// Finds out what one sound session belongs to.
+MixerApp identify(IAudioSessionControl2* control) {
+    MixerApp app;
+    DWORD processId = 0;
+    control->GetProcessId(&processId);
+    if (control->IsSystemSoundsSession() == S_OK || processId == 0) {
+        app.key = app.name = L"System sounds";
+        return app;
+    }
+    app.key = programPath(processId);
+    if (app.key.empty()) {
+        app.key = app.name = L"Program " + std::to_wstring(processId);
+        return app;
+    }
+
+    // Reading the name and icon from the exe is slow, so do it once per program.
+    static std::map<std::wstring, MixerApp> known;
+    auto found = known.find(app.key);
+    if (found != known.end()) return found->second;
+    app.name = programName(app.key);
+    ExtractIconExW(app.key.c_str(), 0, &app.icon, nullptr, 1);
+    known[app.key] = app;
+    return app;
+}
+
+void readSession(IAudioSessionControl* session, const std::vector<VolumeChange>& changes,
+                 std::vector<MixerApp>& apps) {
+    Com<IAudioSessionControl2> control;
+    Com<ISimpleAudioVolume> volume;
+    Com<AudioMeter> meter;
+    if (FAILED(session->QueryInterface(IID_AUDIO_SESSION_CONTROL2, control.any())) ||
+        FAILED(session->QueryInterface(IID_SIMPLE_AUDIO_VOLUME, volume.any())) ||
+        FAILED(session->QueryInterface(IID_AUDIO_METER, meter.any()))) return;
+
+    AudioSessionState state = AudioSessionStateInactive;
+    session->GetState(&state);
+    if (state == AudioSessionStateExpired) return; // that program has stopped
+
+    MixerApp app = identify(control.pointer);
+    for (const VolumeChange& change : changes) {
+        if (change.key != app.key) continue;
+        volume->SetMasterVolume(change.volume, nullptr);
+        if (change.volume > 0) volume->SetMute(FALSE, nullptr);
+    }
+
+    BOOL muted = FALSE;
+    float peak = 0; // how loud it is at this very moment
+    volume->GetMasterVolume(&app.volume);
+    volume->GetMute(&muted);
+    meter->GetPeakValue(&peak);
+    if (muted) app.volume = 0;
+    // An app at 0% is silent, but must stay in the list: otherwise you could never
+    // turn it up again.
+    bool active = state == AudioSessionStateActive;
+    app.audible = active && (peak > 0.0005f || app.volume < 0.005f);
+
+    // One program can have several sessions. Show it once.
+    for (MixerApp& other : apps) {
+        if (other.key != app.key) continue;
+        if (app.audible && !other.audible) other.volume = app.volume;
+        other.audible = other.audible || app.audible;
+        return;
+    }
+    apps.push_back(app);
+}
+
+// Goes through all sound of all speakers and headsets. Sets the volumes you
+// changed and collects the current ones.
+void readMixer(const std::vector<VolumeChange>& changes, std::vector<MixerApp>& apps) {
+    Com<IMMDeviceEnumerator> enumerator;
+    Com<IMMDeviceCollection> devices;
+    if (FAILED(CoCreateInstance(ID_DEVICE_ENUMERATOR, nullptr, CLSCTX_ALL,
+                                IID_DEVICE_ENUMERATOR, enumerator.any())) ||
+        FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices.pointer))) return;
+
+    UINT deviceCount = 0;
+    devices->GetCount(&deviceCount);
+    for (UINT d = 0; d < deviceCount; d++) {
+        Com<IMMDevice> device;
+        Com<IAudioSessionManager2> manager;
+        Com<IAudioSessionEnumerator> sessions;
+        if (FAILED(devices->Item(d, &device.pointer)) ||
+            FAILED(device->Activate(IID_AUDIO_SESSION_MANAGER2, CLSCTX_ALL, nullptr, manager.any())) ||
+            FAILED(manager->GetSessionEnumerator(&sessions.pointer))) continue;
+
+        int sessionCount = 0;
+        sessions->GetCount(&sessionCount);
+        for (int i = 0; i < sessionCount; i++) {
+            Com<IAudioSessionControl> session;
+            if (SUCCEEDED(sessions->GetSession(i, &session.pointer))) {
+                readSession(session.pointer, changes, apps);
+            }
+        }
+    }
+}
+
+// One round of work: apply your changes and, if the mixer is open, report back.
+void mixerRound() {
+    std::vector<VolumeChange> changes;
+    auto* snapshot = new MixerSnapshot;
+    AcquireSRWLockExclusive(&g_mixerLock);
+    changes.swap(g_volumeChanges);
+    snapshot->changesDone = g_changesMade;
+    ReleaseSRWLockExclusive(&g_mixerLock);
+
+    readMixer(changes, snapshot->apps);
+    if (!PostMessageW(g_window, WM_MIXER, 0, reinterpret_cast<LPARAM>(snapshot))) delete snapshot;
+}
+
+DWORD WINAPI mixerThread(void*) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    while (true) {
+        WaitForSingleObject(g_mixerWork, INFINITE); // sleeps while the mixer is closed
+        // Switch it off before looking, so that a change made meanwhile isn't missed.
+        ResetEvent(g_mixerWork);
+        bool open = g_mixerOpen;
+        mixerRound();
+        if (open) {
+            SetEvent(g_mixerWork); // go again; the round after closing is the last
+            Sleep(50);
+        }
+    }
+}
+
+// ---------- volume mixer: the window ----------
+
+constexpr int MIXER_WIDTH = 440;
+constexpr int MIXER_ROW = 44;       // height of one app
+constexpr int MIXER_PADDING = 8;
+constexpr int MIXER_MAX_ROWS = 12;
+constexpr float MIXER_STEP = 0.05f; // 5% for each step of the scroll wheel
+
+HWND g_mixer = nullptr;
+std::vector<MixerApp> g_mixerRows;
+RECT g_mixerMonitor = {};
+bool g_mixerShown = false;
+int g_mixerHover = -1;          // the selected row, or -1
+int g_mouseRow = -1;            // the row the mouse is on, or -1
+bool g_ctrlSelected = false;    // you selected the row with Ctrl, not with the mouse
+bool g_ctrlWasDown = false;
+int g_wheelRest = 0;            // some mice scroll in smaller steps
+bool g_mouseHidden = false;     // a game has hidden the mouse
+int g_pointerY = 0;             // then this is our own invisible mouse
+ULONGLONG g_mixerOpenedAt = 0;
+
+int mixerHeight() {
+    int rows = g_mixerRows.empty() ? 1 : static_cast<int>(g_mixerRows.size());
+    return 2 * MIXER_PADDING + rows * MIXER_ROW;
+}
+
+void drawMixer(HDC dc) {
+    static HFONT font = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                    CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    const COLORREF white = RGB(255, 255, 255), green = RGB(30, 215, 96);
+    fill(dc, {0, 0, MIXER_WIDTH, mixerHeight()}, RGB(24, 24, 24));
+    SetBkMode(dc, TRANSPARENT);
+    if (g_mixerRows.empty()) {
+        drawText(dc, font, white, L"Nothing is making sound", {0, 0, MIXER_WIDTH, mixerHeight()},
+                 DT_CENTER | DT_VCENTER);
+        return;
+    }
+
+    int y = MIXER_PADDING;
+    for (int i = 0; i < static_cast<int>(g_mixerRows.size()); i++, y += MIXER_ROW) {
+        const MixerApp& app = g_mixerRows[i];
+        const int middle = y + MIXER_ROW / 2;
+        if (i == g_mixerHover) fill(dc, {6, y + 2, MIXER_WIDTH - 6, y + MIXER_ROW - 2}, RGB(60, 60, 60));
+
+        HICON icon = app.icon ? app.icon : LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+        DrawIconEx(dc, 16, middle - 12, icon, 24, 24, 0, nullptr, DI_NORMAL);
+        drawText(dc, font, white, app.name.c_str(), {52, y, 210, y + MIXER_ROW}, DT_LEFT | DT_VCENTER);
+
+        const int left = 222, right = 374;
+        int filled = static_cast<int>((right - left) * app.volume + 0.5f);
+        fill(dc, {left, middle - 3, right, middle + 3}, RGB(90, 90, 90));
+        fill(dc, {left, middle - 3, left + filled, middle + 3}, green);
+
+        wchar_t percent[16];
+        wsprintfW(percent, L"%d%%", static_cast<int>(app.volume * 100 + 0.5f));
+        drawText(dc, font, white, percent, {376, y, MIXER_WIDTH - 14, y + MIXER_ROW}, DT_RIGHT | DT_VCENTER);
+    }
+}
+
+LRESULT CALLBACK mixerProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_PAINT) {
+        paintWindow(window, MIXER_WIDTH, mixerHeight(), drawMixer);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void createMixer(HINSTANCE instance) {
+    g_mixer = createTopWindow(instance, L"CToolsMixer", mixerProc, MIXER_WIDTH, MIXER_ROW);
+    g_mixerWork = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_mixer || !g_mixerWork) return;
+    HANDLE thread = CreateThread(nullptr, 0, mixerThread, nullptr, 0, nullptr);
+    if (thread) CloseHandle(thread); // the thread itself keeps running
+}
+
+int mixerLeft() { return (g_mixerMonitor.left + g_mixerMonitor.right - MIXER_WIDTH) / 2; }
+int mixerTop()  { return g_mixerMonitor.top + 8; }
+
+// Shows the window, or adjusts it to the number of rows.
+void showMixer() {
+    int height = mixerHeight();
+    SetWindowRgn(g_mixer, CreateRoundRectRgn(0, 0, MIXER_WIDTH + 1, height + 1, 16, 16), FALSE);
+    SetWindowPos(g_mixer, HWND_TOPMOST, mixerLeft(), mixerTop(), MIXER_WIDTH, height,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_mixer, nullptr, FALSE);
+    g_mixerShown = true;
+}
+
+bool mixerKeyHeld() {
+    BYTE key = LOBYTE(g_actions[MIXER_ACTION].keybind);
+    // Our hook hides our mouse buttons from Windows, so ask the hook about those.
+    return isMouseButton(key) ? g_swallowed[key] : (GetAsyncKeyState(key) & 0x8000) != 0;
+}
+
+void openMixer() {
+    if (g_mixerOpen || !g_mixer || !g_mixerWork) return;
+    g_mixerRows.clear();
+    g_mixerShown = false;
+    g_mixerHover = -1;
+    g_mouseRow = -1;
+    g_ctrlSelected = false;
+    g_ctrlWasDown = true; // Ctrl is part of the keybind: only count new presses
+    g_wheelRest = 0;
+    g_mixerOpenedAt = GetTickCount64();
+
+    CURSORINFO cursor = {};
+    cursor.cbSize = sizeof(cursor);
+    g_mouseHidden = GetCursorInfo(&cursor) && !(cursor.flags & CURSOR_SHOWING);
+    g_pointerY = MIXER_PADDING + MIXER_ROW / 2; // starts at the first app
+
+    // The monitor your mouse is on, or the one with the game that has hidden it.
+    MONITORINFO monitor = {};
+    monitor.cbSize = sizeof(monitor);
+    GetMonitorInfoW(g_mouseHidden ? MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY)
+                                  : MonitorFromPoint(cursor.ptScreenPos, MONITOR_DEFAULTTOPRIMARY), &monitor);
+    g_mixerMonitor = monitor.rcMonitor;
+
+    startMouseHook(); // to get the scroll wheel
+    g_mixerOpen = true;
+    SetEvent(g_mixerWork);
+    SetTimer(g_window, MIXER_TIMER, 15, nullptr);
+}
+
+void closeMixer() {
+    if (!g_mixerOpen) return;
+    KillTimer(g_window, MIXER_TIMER);
+    g_mixerOpen = false;
+    ShowWindow(g_mixer, SW_HIDE);
+
+    bool hookNeeded = false; // are there keybinds with mouse buttons?
+    for (WORD keybind : g_mouseBinds) hookNeeded = hookNeeded || keybind != 0;
+    if (!hookNeeded) stopMouseHook();
+}
+
+void selectRow(int row) {
+    if (row == g_mixerHover) return;
+    g_mixerHover = row;
+    g_wheelRest = 0;
+    InvalidateRect(g_mixer, nullptr, FALSE);
+}
+
+// Each tap on Ctrl goes to the next app: first, second, ... and then the first again.
+void checkCtrl() {
+    bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool tapped = down && !g_ctrlWasDown;
+    g_ctrlWasDown = down;
+    if (!tapped || g_mixerRows.empty()) return;
+    int next = g_ctrlSelected ? g_mixerHover + 1 : 0;
+    g_ctrlSelected = true;
+    selectRow(next % static_cast<int>(g_mixerRows.size()));
+}
+
+void updateHover() {
+    if (g_mouseHidden && g_ctrlSelected) return; // in a game, Ctrl takes over from the mouse
+    int x = MIXER_PADDING, y = g_pointerY;
+    if (!g_mouseHidden) {
+        POINT mouse = {};
+        GetCursorPos(&mouse);
+        x = mouse.x - mixerLeft();
+        y = mouse.y - mixerTop();
+    }
+    int row = -1;
+    if (x >= 0 && x < MIXER_WIDTH && y >= MIXER_PADDING) row = (y - MIXER_PADDING) / MIXER_ROW;
+    if (row >= static_cast<int>(g_mixerRows.size())) row = -1;
+    if (row == g_mouseRow) return; // the mouse didn't go to another row
+    g_mouseRow = row;
+    if (row < 0 && g_ctrlSelected) return; // moving away keeps what Ctrl selected
+    g_ctrlSelected = false;
+    selectRow(row);
+}
+
+void mixerTick() { // every 15 ms while the mixer is open
+    if (!mixerKeyHeld()) {
+        closeMixer();
+        return;
+    }
+    // Give the list a moment before saying that nothing makes sound.
+    if (!g_mixerShown && GetTickCount64() - g_mixerOpenedAt >= 300) showMixer();
+    if (!g_mixerShown) return;
+    updateHover();
+    checkCtrl();
+}
+
+bool mixerMove(POINT to) {
+    if (!g_mixerOpen || !g_mouseHidden || g_ctrlSelected) return false;
+    POINT from = {};
+    GetPhysicalCursorPos(&from); // where the mouse is before this movement
+    int last = mixerHeight() - MIXER_PADDING - 1;
+    g_pointerY += to.y - from.y;
+    if (g_pointerY < MIXER_PADDING) g_pointerY = MIXER_PADDING;
+    if (g_pointerY > last) g_pointerY = last;
+    return true;
+}
+
+bool mixerWheel(int delta) {
+    if (!g_mixerOpen || g_mixerHover < 0 || g_mixerHover >= static_cast<int>(g_mixerRows.size())) return false;
+    g_wheelRest += delta;
+    int steps = g_wheelRest / WHEEL_DELTA;
+    g_wheelRest -= steps * WHEEL_DELTA;
+    if (steps == 0) return true;
+
+    MixerApp& app = g_mixerRows[g_mixerHover];
+    app.volume += steps * MIXER_STEP;
+    if (app.volume < 0.001f) app.volume = 0; // also catches rounding errors
+    if (app.volume > 1) app.volume = 1;
+
+    AcquireSRWLockExclusive(&g_mixerLock);
+    g_volumeChanges.push_back({app.key, app.volume});
+    g_changesMade++;
+    ReleaseSRWLockExclusive(&g_mixerLock);
+    SetEvent(g_mixerWork);
+    InvalidateRect(g_mixer, nullptr, FALSE);
+    return true;
+}
+
+void mixerArrived(const MixerSnapshot& snapshot) {
+    if (!g_mixerOpen) return;
+    size_t before = g_mixerRows.size();
+    for (const MixerApp& app : snapshot.apps) {
+        MixerApp* row = nullptr;
+        for (MixerApp& existing : g_mixerRows) {
+            if (existing.key == app.key) row = &existing;
+        }
+        if (row) {
+            // Skip a volume from before your last scroll: the bar would jump back.
+            if (snapshot.changesDone == g_changesMade) row->volume = app.volume;
+        } else if (app.audible && g_mixerRows.size() < MIXER_MAX_ROWS) {
+            // New ones go at the bottom, and none leave until you let go of the
+            // key. So nothing moves while you are pointing at it.
+            g_mixerRows.push_back(app);
+        }
+    }
+    if (g_mixerRows.size() != before) showMixer();
+    else if (g_mixerShown) InvalidateRect(g_mixer, nullptr, FALSE);
 }
 
 // ---------- opening Spotify first ----------
@@ -817,6 +1320,7 @@ void run(Command command) {
     case Command::Stop:     setPlaying(spotify, false); break;
     case Command::Next:     sendToSpotify(spotify, APPCOMMAND_MEDIA_NEXTTRACK); break;
     case Command::Previous: sendToSpotify(spotify, APPCOMMAND_MEDIA_PREVIOUSTRACK); break;
+    case Command::Mixer:    break; // not for Spotify
     }
 }
 
@@ -1146,7 +1650,7 @@ LRESULT CALLBACK keyBoxProc(HWND box, UINT message, WPARAM wParam, LPARAM lParam
 
 // ---------- settings window ----------
 
-HWND g_startupCheck, g_spotifyCheck, g_overlayCheck, g_screenshotsCheck, g_notifyCheck;
+HWND g_startupCheck, g_spotifyCheck, g_overlayCheck, g_mixerCheck, g_screenshotsCheck, g_notifyCheck;
 HWND g_folderBox;
 
 void setCheck(HWND box, bool on) {
@@ -1158,12 +1662,14 @@ bool isChecked(HWND box) {
 }
 
 void showSettings() {
+    closeMixer();
     // Switch the keybinds off meanwhile, so you can press the same keys again.
     unregisterAll();
     for (const Action& action : g_actions) chooseKeybind(action.keyBox, action.keybind);
     setCheck(g_startupCheck, g_settings.startup);
     setCheck(g_spotifyCheck, g_settings.spotify);
     setCheck(g_overlayCheck, g_settings.overlay);
+    setCheck(g_mixerCheck, g_settings.mixer);
     setCheck(g_screenshotsCheck, g_settings.screenshots);
     setCheck(g_notifyCheck, g_settings.notify);
     SetWindowTextW(g_folderBox, g_settings.folder.c_str());
@@ -1196,13 +1702,13 @@ void browseFolder() {
     CoTaskMemFree(chosen);
 }
 
-// Checks the five keybinds in the window. Shows what's wrong and returns false
-// if they can't be used.
-bool checkKeybinds(const WORD (&chosen)[ACTION_COUNT]) {
-    bool any = false;
+// Checks the keybinds of the tools that are on. Shows what's wrong and returns
+// false if they can't be used.
+bool checkKeybinds(const WORD (&chosen)[ACTION_COUNT], const Settings& settings) {
+    bool anySpotify = false;
     for (int i = 0; i < ACTION_COUNT; i++) {
         if (chosen[i] == 0) continue; // empty box: this action gets no keybind
-        any = true;
+        if (i != MIXER_ACTION) anySpotify = true;
         if (blocksTyping(chosen[i])) {
             warnAbout(i, L"you could no longer use that key or button normally.\n"
                          L"Add Ctrl or Alt, or pick something like F8.");
@@ -1210,15 +1716,24 @@ bool checkKeybinds(const WORD (&chosen)[ACTION_COUNT]) {
         }
         for (int j = 0; j < i; j++) {
             if (chosen[j] == chosen[i]) {
-                warnAbout(i, L"you already use that keybind for another action.");
+                warnAbout(i, L"you already use that keybind for something else.");
                 return false;
             }
         }
     }
-    if (!any) {
+    if (settings.spotify && !anySpotify) {
         warn(L"Click a box and press the key or mouse button you want, or turn the Spotify keybinds off.");
+        return false;
     }
-    return any;
+    if (settings.mixer && chosen[MIXER_ACTION] == 0) {
+        warnAbout(MIXER_ACTION, L"click its box and press Ctrl with the key or mouse button you want to hold, or turn the mixer off.");
+        return false;
+    }
+    if (settings.mixer && !(HIBYTE(chosen[MIXER_ACTION]) & HOTKEYF_CONTROL)) {
+        warnAbout(MIXER_ACTION, L"use Ctrl together with another key or mouse button.");
+        return false;
+    }
+    return true;
 }
 
 void saveSettings() {
@@ -1226,32 +1741,33 @@ void saveSettings() {
     changed.startup     = isChecked(g_startupCheck);
     changed.spotify     = isChecked(g_spotifyCheck);
     changed.overlay     = isChecked(g_overlayCheck);
+    changed.mixer       = isChecked(g_mixerCheck);
     changed.screenshots = isChecked(g_screenshotsCheck);
     changed.notify      = isChecked(g_notifyCheck);
     wchar_t folder[MAX_PATH] = L"";
     GetWindowTextW(g_folderBox, folder, MAX_PATH);
     changed.folder = folder;
 
-    WORD chosen[ACTION_COUNT];
-    for (int i = 0; i < ACTION_COUNT; i++) chosen[i] = g_actions[i].chosen;
+    WORD active[ACTION_COUNT]; // only the keybinds of tools that are on
+    for (int i = 0; i < ACTION_COUNT; i++) {
+        active[i] = isTurnedOn(i, changed) ? g_actions[i].chosen : 0;
+    }
 
     // First check everything, so that a mistake changes nothing.
-    if (changed.spotify && !checkKeybinds(chosen)) return;
+    if (!checkKeybinds(active, changed)) return;
     if (changed.screenshots && !makeFolder(changed.folder)) {
         warn(L"That screenshots folder can't be used. Pick a different one.");
         SetFocus(g_folderBox);
         return;
     }
-    if (changed.spotify) {
-        int failed = registerAll(chosen);
-        if (failed >= 0) {
-            warnAbout(failed, L"another program already uses that keybind. Pick a different one.");
-            return;
-        }
+    int failed = registerAll(active);
+    if (failed >= 0) {
+        warnAbout(failed, L"another program already uses that keybind. Pick a different one.");
+        return;
     }
 
     g_settings = changed;
-    for (int i = 0; i < ACTION_COUNT; i++) g_actions[i].keybind = chosen[i];
+    for (Action& action : g_actions) action.keybind = action.chosen;
     ShowWindow(g_window, SW_HIDE);
     configureScreenshots();
     if (!writeSettings()) {
@@ -1264,7 +1780,6 @@ void saveSettings() {
 
 // Switches the saved keybinds on, or opens the settings if one is taken.
 void activateKeybinds() {
-    if (!g_settings.spotify) return;
     int failed = registerCurrent();
     if (failed >= 0) {
         showSettings();
@@ -1295,29 +1810,34 @@ void createControls(HWND window) {
                          22, 28, 290, 20, 0);
     add(L"STATIC", L"Click a box, then press a key or mouse button.", 0, 22, 52, 290, 18, 0);
     int y = 72;
-    for (int i = 0; i < ACTION_COUNT; i++, y += 32) {
-        add(L"STATIC", g_actions[i].label, 0, 22, y + 4, 90, 18, 0);
-        g_actions[i].keyBox = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP,
-                                  116, y, 200, 24, ID_KEYBOX + i);
+    auto addKeyBox = [&](int action, const wchar_t* label, int top) {
+        add(L"STATIC", label, 0, 22, top + 4, 90, 18, 0);
+        HWND box = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP, 116, top, 200, 24, ID_KEYBOX + action);
         g_editProc = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtrW(g_actions[i].keyBox, GWLP_WNDPROC,
-                              reinterpret_cast<LONG_PTR>(keyBoxProc)));
-    }
+            SetWindowLongPtrW(box, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(keyBoxProc)));
+        g_actions[action].keyBox = box;
+    };
+    for (int i = 0; i < MIXER_ACTION; i++, y += 32) addKeyBox(i, g_actions[i].label, y);
     g_overlayCheck = add(L"BUTTON", L"Show the song on screen", BS_AUTOCHECKBOX | WS_TABSTOP,
                          22, 233, 290, 20, 0);
 
-    add(L"BUTTON", L"Screenshots", BS_GROUPBOX, 10, 268, 320, 106, 0);
+    add(L"BUTTON", L"Volume mixer", BS_GROUPBOX, 10, 268, 320, 82, 0);
+    g_mixerCheck = add(L"BUTTON", L"Hold a key to change the volume of apps",
+                       BS_AUTOCHECKBOX | WS_TABSTOP, 22, 288, 290, 20, 0);
+    addKeyBox(MIXER_ACTION, L"Ctrl + hold", 314);
+
+    add(L"BUTTON", L"Screenshots", BS_GROUPBOX, 10, 358, 320, 106, 0);
     g_screenshotsCheck = add(L"BUTTON", L"Save screenshots automatically",
-                             BS_AUTOCHECKBOX | WS_TABSTOP, 22, 288, 290, 20, 0);
+                             BS_AUTOCHECKBOX | WS_TABSTOP, 22, 378, 290, 20, 0);
     g_notifyCheck = add(L"BUTTON", L"Show a notification", BS_AUTOCHECKBOX | WS_TABSTOP,
-                        22, 312, 290, 20, 0);
-    g_folderBox = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 22, 339, 210, 24, 0);
-    add(L"BUTTON", L"Browse...", WS_TABSTOP, 240, 338, 76, 26, ID_BROWSE);
+                        22, 402, 290, 20, 0);
+    g_folderBox = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 22, 429, 210, 24, 0);
+    add(L"BUTTON", L"Browse...", WS_TABSTOP, 240, 428, 76, 26, ID_BROWSE);
 
     g_startupCheck = add(L"BUTTON", L"Run at startup", BS_AUTOCHECKBOX | WS_TABSTOP,
-                         14, 386, 130, 20, 0);
-    add(L"BUTTON", L"Save", BS_DEFPUSHBUTTON | WS_TABSTOP, 160, 383, 80, 26, ID_SAVE);
-    add(L"BUTTON", L"Cancel", WS_TABSTOP, 250, 383, 80, 26, ID_CANCEL);
+                         14, 476, 130, 20, 0);
+    add(L"BUTTON", L"Save", BS_DEFPUSHBUTTON | WS_TABSTOP, 160, 473, 80, 26, ID_SAVE);
+    add(L"BUTTON", L"Cancel", WS_TABSTOP, 250, 473, 80, 26, ID_CANCEL);
 }
 
 // ---------- window messages ----------
@@ -1336,6 +1856,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_HOTKEY: { // wParam is the index of the action
         int index = static_cast<int>(wParam);
         if (index < 0 || index >= ACTION_COUNT) return 0;
+        if (index == MIXER_ACTION) {
+            openMixer();
+            return 0;
+        }
         g_actions[index].pending++;
         // With Ctrl or Alt still down, Spotify could see "Ctrl+Play" and ignore
         // it. So check every 10 ms and send the command once they are released.
@@ -1347,6 +1871,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_TIMER:
         if (wParam == OPEN_TIMER) continueOpening();
         else if (wParam == OVERLAY_TIMER) hideOverlay();
+        else if (wParam == MIXER_TIMER) mixerTick();
         else if (!modifierHeld()) {
             KillTimer(window, TIMER_ID);
             pressPending();
@@ -1357,6 +1882,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         Song* song = reinterpret_cast<Song*>(lParam);
         songArrived(*song);
         delete song;
+        return 0;
+    }
+
+    case WM_MIXER: {
+        auto* snapshot = reinterpret_cast<MixerSnapshot*>(lParam);
+        mixerArrived(*snapshot);
+        delete snapshot;
         return 0;
     }
 
@@ -1430,7 +1962,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     RegisterClassW(&windowClass);
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    RECT size = {0, 0, 340, 420}; // the inside; this adds the title bar and borders
+    RECT size = {0, 0, 340, 510}; // the inside; this adds the title bar and borders
     AdjustWindowRect(&size, style, FALSE);
     g_window = CreateWindowExW(0, windowClass.lpszClassName, APP_NAME,
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -1439,6 +1971,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     if (!g_window) return 1;
     addTrayIcon();
     createOverlay(instance);
+    createMixer(instance);
 
     bool firstRun = !settingsFileExists();
     if (firstRun) {
