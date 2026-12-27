@@ -3,7 +3,7 @@
 Small Windows tools in one program, written in C++. For Windows 10 and 11.
 
 - **Menu:** one key opens it. Change the volume of each app, search your PC, open recent folders, switch windows and see your Spotify song.
-- **Window hotkeys:** hold mouse side button 1 and press a letter to jump to a program.
+- **Window hotkeys:** hold a button of your choice (mouse side button 1 at first) and press a letter to open a program on the screen your mouse is on. Press it again to minimize it.
 - **Spotify keybinds:** play, pause and skip from anywhere. Only Spotify reacts, never your browser.
 - **Swap screens:** swap everything on your two monitors.
 - **Screenshots:** every screenshot is saved as a PNG.
@@ -21,7 +21,7 @@ To update, open a newer `ctools.exe`. Your settings stay. To remove CTools, use 
 ## Optional
 
 - **Search bar:** appears if you have [Everything](https://www.voidtools.com) installed.
-- **Next 3 songs and your last 5 playlists:** needs Spotify Premium and your own free Client ID. Click Connect in the CTools settings and follow the steps.
+- **Next 3 songs and your playlists:** needs Spotify Premium and your own free Client ID. Click Connect in the CTools settings and follow the steps.
 
 ## Build
 

@@ -7,8 +7,8 @@
 //                  (yellow); scroll to change it
 //                - search: finds any file, if you have Everything installed
 //                - the folders you opened last, and your open windows
-//                - the current song, the next three, and your last playlists
-//   Windows:     hold side button 1 + a letter to jump to a program.
+//                - the current song, the next three, and your playlists
+//   Windows:     hold a button + a letter to jump to a program.
 //   Screens:     swaps everything on your two monitors with one keybind.
 //   Screenshots: saves every screenshot you make as a PNG, with a notification.
 //
@@ -39,6 +39,7 @@
 #include <wincrypt.h>
 #include <winhttp.h>
 #include <commctrl.h> // for the HOTKEYF_ numbers
+#include <commdlg.h> // for choosing a color
 #include <shellapi.h>
 #include <shlobj.h>
 #include <gdiplus.h>
@@ -92,9 +93,10 @@ constexpr int ID_CANCEL   = IDCANCEL; // Escape presses this button
 constexpr int ID_KEYBOX   = 100; // 100, 101, ...: one box per action
 constexpr int ID_BROWSE     = 150;
 constexpr int ID_CONNECT    = 151;
+constexpr int ID_COLOR      = 152;
 constexpr int LETTER_ID     = 1000; // keybinds 1000 + a letter: see startLetters
 
-constexpr BYTE SWITCH_BUTTON = VK_XBUTTON1; // hold it and press a letter
+constexpr UINT_PTR HOLD_TIMER = 7;    // waits until you let go of the key for the letters
 
 // The parts of the menu that Ctrl goes through, in this order.
 constexpr int PANEL_VOLUME  = 0;
@@ -114,7 +116,9 @@ struct Settings {
     bool startup = true;       // start with Windows
     bool spotify = true;       // the Spotify keybinds
     bool overlay = true;       // show the song after using one
+    bool overlayMore = true;   // and also the next songs and the playlists
     bool mixer = true;         // the menu
+    COLORREF textColor = RGB(255, 255, 255); // in the menu and the overlay
     bool screenshots = true;   // save screenshots
     bool notify = true;        // show a notification for each one
     std::wstring folder = L"D:\\Screenshots";
@@ -123,7 +127,7 @@ Settings g_settings;
 
 // ---------- the actions ----------
 
-enum class Command { Toggle, Play, Stop, Next, Previous, Mixer, Swap };
+enum class Command { Toggle, Play, Stop, Next, Previous, Mixer, Swap, Hold };
 
 struct Action {
     const wchar_t* label;        // text in the settings window
@@ -144,19 +148,23 @@ Action g_actions[] = {
     {L"CTools menu",    L"Key",      Command::Mixer,    0, 0, nullptr, 0},
     // Starts as Shift + mouse side button 1.
     {L"Swap screens",   L"SwapKey",  Command::Swap, MAKEWORD(VK_XBUTTON1, HOTKEYF_SHIFT), 0, nullptr, 0},
+    // Hold this and press a letter to go to a program.
+    {L"Hold + letter",  L"HoldKey",  Command::Hold, VK_XBUTTON1, 0, nullptr, 0},
 };
 constexpr int ACTION_COUNT = ARRAYSIZE(g_actions);
-constexpr int SWAP_ACTION = ACTION_COUNT - 1;
-constexpr int MIXER_ACTION = ACTION_COUNT - 2; // the ones before it are for Spotify
+constexpr int HOLD_ACTION = ACTION_COUNT - 1;
+constexpr int SWAP_ACTION = ACTION_COUNT - 2;
+constexpr int MIXER_ACTION = ACTION_COUNT - 3; // the ones before it are for Spotify
 
 bool isTurnedOn(int action, const Settings& settings) {
-    if (action == SWAP_ACTION) return true; // an empty keybind is its off switch
+    if (action == SWAP_ACTION || action == HOLD_ACTION) return true; // an empty keybind is its off switch
     return action == MIXER_ACTION ? settings.mixer : settings.spotify;
 }
 
 // In which part of settings.ini its keybind is.
 const wchar_t* sectionOf(const Action& action) {
     if (action.command == Command::Swap) return L"Screens";
+    if (action.command == Command::Hold) return L"Menu";
     return action.command == Command::Mixer ? L"Mixer" : L"Spotify";
 }
 
@@ -164,6 +172,7 @@ HWND g_window = nullptr;
 std::atomic<bool> g_mixerOpen{false};  // the menu is open
 HHOOK g_mouseHook = nullptr;           // only set while a mouse button is in use
 WORD g_mouseBinds[ACTION_COUNT] = {}; // the mouse keybinds that are active now
+BYTE g_holdKey = 0; // the key or mouse button to hold for the letters, 0 = none
 WNDPROC g_editProc = nullptr;          // the normal behaviour of a text box
 UINT g_taskbarCreated = 0; // Windows broadcasts this when the taskbar (re)starts
 
@@ -177,6 +186,32 @@ bool writeText(const wchar_t* section, const wchar_t* name, const std::wstring& 
     return WritePrivateProfileStringW(section, name, text.c_str(), SETTINGS_FILE) != 0;
 }
 
+// Colors are saved like on websites: FF6400 is orange. Anything else gives white.
+COLORREF readColor(const wchar_t* section, const wchar_t* name) {
+    wchar_t text[16] = L"";
+    GetPrivateProfileStringW(section, name, L"", text, ARRAYSIZE(text), SETTINGS_FILE);
+    unsigned value = 0;
+    int digits = 0;
+    for (const wchar_t* c = text; *c; c++, digits++) {
+        if (*c >= L'0' && *c <= L'9') value = value * 16 + (*c - L'0');
+        else if (*c >= L'A' && *c <= L'F') value = value * 16 + (*c - L'A' + 10);
+        else if (*c >= L'a' && *c <= L'f') value = value * 16 + (*c - L'a' + 10);
+        else return RGB(255, 255, 255);
+    }
+    if (digits != 6) return RGB(255, 255, 255);
+    return RGB(value >> 16 & 255, value >> 8 & 255, value & 255);
+}
+
+std::wstring colorToText(COLORREF color) {
+    const wchar_t* digits = L"0123456789ABCDEF";
+    std::wstring text;
+    for (int part : {GetRValue(color), GetGValue(color), GetBValue(color)}) {
+        text += digits[part / 16];
+        text += digits[part % 16];
+    }
+    return text;
+}
+
 bool settingsFileExists() {
     return GetFileAttributesW(SETTINGS_FILE) != INVALID_FILE_ATTRIBUTES;
 }
@@ -185,7 +220,9 @@ void loadSettings() {
     g_settings.startup     = readNumber(L"General", L"Startup", 1) != 0;
     g_settings.spotify     = readNumber(L"Spotify", L"Enabled", 1) != 0;
     g_settings.overlay     = readNumber(L"Spotify", L"Overlay", 1) != 0;
+    g_settings.overlayMore = readNumber(L"Spotify", L"OverlayMore", 1) != 0;
     g_settings.mixer       = readNumber(L"Mixer", L"Enabled", 1) != 0;
+    g_settings.textColor   = readColor(L"Menu", L"TextColor");
     g_settings.screenshots = readNumber(L"Screenshots", L"Enabled", 1) != 0;
     g_settings.notify      = readNumber(L"Screenshots", L"Notification", 1) != 0;
 
@@ -217,10 +254,12 @@ bool writeSettings() {
     bool ok = writeText(L"General", L"Startup", yesNo(g_settings.startup));
     ok = writeText(L"Spotify", L"Enabled", yesNo(g_settings.spotify)) && ok;
     ok = writeText(L"Spotify", L"Overlay", yesNo(g_settings.overlay)) && ok;
+    ok = writeText(L"Spotify", L"OverlayMore", yesNo(g_settings.overlayMore)) && ok;
     for (const Action& action : g_actions) {
         ok = writeText(sectionOf(action), action.settingName, std::to_wstring(action.keybind)) && ok;
     }
     ok = writeText(L"Mixer", L"Enabled", yesNo(g_settings.mixer)) && ok;
+    ok = writeText(L"Menu", L"TextColor", colorToText(g_settings.textColor)) && ok;
     ok = writeText(L"Screenshots", L"Enabled", yesNo(g_settings.screenshots)) && ok;
     ok = writeText(L"Screenshots", L"Notification", yesNo(g_settings.notify)) && ok;
     ok = writeText(L"Screenshots", L"Folder", g_settings.folder) && ok;
@@ -352,7 +391,7 @@ LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam) {
                 if (g_mouseBinds[i] == pressed) action = i;
             }
             bool forMenu = button == VK_MBUTTON && menuClick(true);
-            bool forSwitching = button == SWITCH_BUTTON && switchButtonWanted();
+            bool forSwitching = button == g_holdKey && switchButtonWanted();
             if (action >= 0 || forMenu || forSwitching) {
                 g_swallowed[button] = true;
                 g_heldAction[button] = forMenu ? -1 : action;
@@ -389,6 +428,8 @@ void unregisterAll() {
         UnregisterHotKey(g_window, i);
         g_mouseBinds[i] = 0;
     }
+    g_holdKey = 0;
+    KillTimer(g_window, HOLD_TIMER);
     stopLetters();
     stopMouseHook();
 }
@@ -400,6 +441,10 @@ int registerAll(const WORD (&keybinds)[ACTION_COUNT]) {
     for (int i = 0; i < ACTION_COUNT; i++) {
         if (keybinds[i] == 0) continue; // no keybind for this action
 
+        if (i == HOLD_ACTION) {
+            g_holdKey = LOBYTE(keybinds[i]);
+            if (isMouseButton(g_holdKey)) continue; // the hook starts below, if it's needed
+        }
         if (isMouseButton(LOBYTE(keybinds[i]))) {
             if (!startMouseHook()) {
                 unregisterAll();
@@ -514,16 +559,20 @@ bool g_changedTo = false;  // and what we changed it to
 
 // While music plays, Spotify's title is "Artist - Song". Otherwise it is just
 // "Spotify Premium" or "Spotify Free".
+bool hasSong(const wchar_t* title) {
+    for (const wchar_t* c = title; *c; c++) {
+        if (c[0] == L' ' && c[1] == L'-' && c[2] == L' ') return true;
+    }
+    return false;
+}
+
 bool isPlaying(HWND spotify) {
     // The title needs a moment to change, so trust our own last action first.
     if (g_changedAt != 0 && GetTickCount64() - g_changedAt < 1500) return g_changedTo;
 
     wchar_t title[512] = L"";
     GetWindowTextW(spotify, title, ARRAYSIZE(title));
-    for (const wchar_t* c = title; *c; c++) {
-        if (c[0] == L' ' && c[1] == L'-' && c[2] == L' ') return true;
-    }
-    return false;
+    return hasSong(title);
 }
 
 void sendToSpotify(HWND spotify, WORD command) {
@@ -808,6 +857,7 @@ bool g_overlayActive = false;
 RECT g_overlayScreen = {};
 wchar_t g_titleBefore[512] = L""; // Spotify's window title before a skip
 ULONGLONG g_skipUntil = 0;        // how long we wait for the new song
+bool g_waitForPlaying = false;    // you chose a playlist, so it has to start first
 
 // The overlay is the Spotify part of the menu, so these are in the menu section.
 void newSong(const Song& song);
@@ -817,6 +867,12 @@ void hideSpotify();
 void formatTime(LONGLONG time, wchar_t (&text)[32]) {
     int seconds = static_cast<int>(time / 10000000);
     wsprintfW(text, L"%d:%02d", seconds / 60, seconds % 60);
+}
+
+// A darker version of the text color, for less important text. 255 = not darker.
+COLORREF dimText(int brightness) {
+    const COLORREF color = g_settings.textColor;
+    return RGB(GetRValue(color) * brightness / 255, GetGValue(color) * brightness / 255, GetBValue(color) * brightness / 255);
 }
 
 void drawText(HDC dc, HFONT font, COLORREF color, const wchar_t* text, RECT area, UINT align) {
@@ -834,14 +890,21 @@ void fill(HDC dc, RECT area, COLORREF color) {
 constexpr int COVER_SIZE = 72;
 HBITMAP currentCover(); // in the menu section; nullptr if there is none (yet)
 
+std::wstring g_fromPlaylist; // the name of the playlist you're in, or empty
+
 void drawSong(HDC dc) {
     static HFONT big = CreateFontW(-18, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                                    CLEARTYPE_QUALITY, 0, L"Segoe UI");
     static HFONT small_ = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                                       CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    const COLORREF white = RGB(255, 255, 255), grey = RGB(180, 180, 180), green = RGB(30, 215, 96);
+    static HFONT tiny = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                    CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    const COLORREF normal = g_settings.textColor, grey = dimText(180), green = RGB(30, 215, 96);
     const HBITMAP cover = currentCover();
     const int left = cover ? 14 + COVER_SIZE + 12 : 16, right = OVERLAY_WIDTH - 16;
+    // The playlist needs a line, so then the rest moves a little.
+    const bool from = !g_fromPlaylist.empty();
+    const int top = from ? 6 : 10, artist = from ? 29 : 35, bar = from ? 68 : 62, times = bar + 10;
 
     fill(dc, {0, 0, OVERLAY_WIDTH, OVERLAY_HEIGHT}, RGB(24, 24, 24));
     SetBkMode(dc, TRANSPARENT);
@@ -852,20 +915,21 @@ void drawSong(HDC dc) {
         SelectObject(picture, old);
         DeleteDC(picture);
     }
-    drawText(dc, big, white, g_song.title, {left, 10, right, 34}, DT_LEFT);
-    drawText(dc, small_, grey, g_song.artist, {left, 35, right, 54}, DT_LEFT);
-    if (!g_song.playing) drawText(dc, small_, grey, L"Paused", {left, 72, right, 92}, DT_CENTER);
+    drawText(dc, big, normal, g_song.title, {left, top, right, top + 24}, DT_LEFT);
+    drawText(dc, small_, grey, g_song.artist, {left, artist, right, artist + 19}, DT_LEFT);
+    if (from) drawText(dc, tiny, dimText(150), (L"From: " + g_fromPlaylist).c_str(), {left, 48, right, 65}, DT_LEFT);
+    if (!g_song.playing) drawText(dc, small_, grey, L"Paused", {left, times, right, times + 20}, DT_CENTER);
     if (g_song.length <= 0) return; // no times known
 
     int filled = static_cast<int>((right - left) * g_song.position / g_song.length);
-    fill(dc, {left, 62, right, 66}, RGB(70, 70, 70));
-    fill(dc, {left, 62, left + filled, 66}, green);
+    fill(dc, {left, bar, right, bar + 4}, RGB(70, 70, 70));
+    fill(dc, {left, bar, left + filled, bar + 4}, green);
 
     wchar_t time[32];
     formatTime(g_song.position, time);
-    drawText(dc, small_, grey, time, {left, 72, right, 92}, DT_LEFT);
+    drawText(dc, small_, grey, time, {left, times, right, times + 20}, DT_LEFT);
     formatTime(g_song.length, time);
-    drawText(dc, small_, grey, time, {left, 72, right, 92}, DT_RIGHT);
+    drawText(dc, small_, grey, time, {left, times, right, times + 20}, DT_RIGHT);
 }
 
 // Draws on a hidden picture first and copies it in one go: no flicker.
@@ -913,18 +977,30 @@ void startReader() {
 }
 
 // Asks for the overlay. It appears as soon as the reader thread has the song.
-void showOverlay(HWND spotify, bool skipping) {
+// "wait" is how many milliseconds a new song may take, or 0 if it stays the same.
+void showOverlay(HWND spotify, UINT wait) {
     if (!g_settings.overlay || !g_wantSong || g_mixerOpen) return;
+    g_waitForPlaying = false;
     g_skipUntil = 0;
-    if (skipping) {
-        GetWindowTextW(spotify, g_titleBefore, ARRAYSIZE(g_titleBefore));
-        g_skipUntil = GetTickCount64() + 1000;
+    if (wait > 0) {
+        g_titleBefore[0] = 0;
+        if (spotify) GetWindowTextW(spotify, g_titleBefore, ARRAYSIZE(g_titleBefore));
+        g_skipUntil = GetTickCount64() + wait;
     }
     g_overlayScreen = freeScreen(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY));
     g_overlayActive = true;
-    SetTimer(g_window, OVERLAY_TIMER, OVERLAY_TIME, nullptr); // restarts if it was running
+    SetTimer(g_window, OVERLAY_TIMER, wait + OVERLAY_TIME, nullptr); // restarts if it was running
     SetTimer(g_window, HOVER_TIMER, 30, nullptr);
     SetEvent(g_wantSong);
+}
+
+// After choosing a playlist: shows the overlay once its first song plays.
+void showChosenPlaylist(const RECT& screen) {
+    HWND spotify = findSpotify();
+    showOverlay(spotify, spotify ? 4000 : 20000); // opening Spotify takes longer
+    if (!g_overlayActive) return;
+    g_overlayScreen = screen;
+    g_waitForPlaying = true;
 }
 
 void hideOverlay() {
@@ -948,7 +1024,11 @@ void songArrived(const Song& song) {
         wchar_t title[512] = L"";
         HWND spotify = findSpotify();
         if (spotify) GetWindowTextW(spotify, title, ARRAYSIZE(title));
-        if (lstrcmpW(title, g_titleBefore) == 0) return;
+        if (lstrcmpW(title, g_titleBefore) == 0 || (g_waitForPlaying && !hasSong(title))) return;
+    }
+    if (g_skipUntil != 0) { // here it is, so from now on it stays the normal time
+        g_skipUntil = 0;
+        SetTimer(g_window, OVERLAY_TIMER, OVERLAY_TIME, nullptr);
     }
     newSong(song);
     // Doing this on every update also puts it back on top if a game moved above it.
@@ -1207,11 +1287,11 @@ int mixerHeight() {
 void drawMixer(HDC dc) {
     static HFONT font = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                                     CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    const COLORREF white = RGB(255, 255, 255), green = RGB(30, 215, 96), yellow = RGB(240, 190, 40);
+    const COLORREF normal = g_settings.textColor, green = RGB(30, 215, 96), yellow = RGB(240, 190, 40);
     fill(dc, {0, 0, MIXER_WIDTH, mixerHeight()}, RGB(24, 24, 24));
     SetBkMode(dc, TRANSPARENT);
     if (g_mixerRows.empty()) {
-        drawText(dc, font, white, L"No app has made sound yet", {0, 0, MIXER_WIDTH, mixerHeight()},
+        drawText(dc, font, normal, L"No app has made sound yet", {0, 0, MIXER_WIDTH, mixerHeight()},
                  DT_CENTER | DT_VCENTER);
         return;
     }
@@ -1224,7 +1304,7 @@ void drawMixer(HDC dc) {
 
         HICON icon = app.icon ? app.icon : LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
         DrawIconEx(dc, 16, middle - 12, icon, 24, 24, 0, nullptr, DI_NORMAL);
-        drawText(dc, font, white, app.name.c_str(), {52, y, 210, y + MIXER_ROW}, DT_LEFT | DT_VCENTER);
+        drawText(dc, font, normal, app.name.c_str(), {52, y, 210, y + MIXER_ROW}, DT_LEFT | DT_VCENTER);
 
         const int left = 222, right = 374;
         int filled = static_cast<int>((right - left) * app.volume + 0.5f);
@@ -1233,7 +1313,7 @@ void drawMixer(HDC dc) {
 
         wchar_t percent[16];
         wsprintfW(percent, L"%d%%", static_cast<int>(app.volume * 100 + 0.5f));
-        drawText(dc, font, white, percent, {376, y, MIXER_WIDTH - 14, y + MIXER_ROW}, DT_RIGHT | DT_VCENTER);
+        drawText(dc, font, normal, percent, {376, y, MIXER_WIDTH - 14, y + MIXER_ROW}, DT_RIGHT | DT_VCENTER);
     }
 }
 
@@ -1397,7 +1477,7 @@ void swapScreens() {
 
 // ---------- switching between windows ----------
 
-// Hold mouse side button 1 and press a letter to jump to the program with that key.
+// Hold a button (side button 1 by default) and press a letter to jump to the program with that key.
 // The programs are saved, so this also works after a restart, and opens a program
 // that is closed. Side button 1 + Tab goes back to the window you had before.
 
@@ -1413,8 +1493,8 @@ std::vector<BYTE> letterKeys() {
     return keys;
 }
 
-// Is side button 1 for switching? Then we have to catch it.
-bool switchButtonWanted() { return g_mixerOpen || !g_appKeys.empty(); }
+// Is a mouse button for the letters? Then we have to catch it.
+bool switchButtonWanted() { return isMouseButton(g_holdKey) && (g_mixerOpen || !g_appKeys.empty()); }
 
 void loadAppKeys() {
     g_appKeys.clear();
@@ -1451,7 +1531,7 @@ void assignKey(BYTE key, const std::wstring& path) {
     if (old != key) setAppKey(key, path);
 }
 
-// The letters are only ours while you hold the side button, so typing stays normal.
+// The letters are only ours while you hold the button, so typing stays normal.
 void startLetters() {
     g_letterUsed = false;
     if (g_lettersOn) return;
@@ -1523,31 +1603,45 @@ void activateWindow(HWND window) {
     AttachThreadInput(ours, front, FALSE);
 }
 
-// Puts a window maximized on your main screen, and in front.
-void bringToMain(HWND window) {
+bool readScreen(HMONITOR monitor, Screen& screen) {
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) return false;
+    screen.monitor = monitor;
+    screen.all = info.rcMonitor;
+    screen.work = info.rcWork;
+    return true;
+}
+
+bool coversScreen(HWND window, const Screen& screen) {
+    RECT r = {};
+    GetWindowRect(window, &r);
+    return r.left <= screen.all.left && r.top <= screen.all.top &&
+           r.right >= screen.all.right && r.bottom >= screen.all.bottom;
+}
+
+bool canMaximize(HWND window) {
+    return (GetWindowLongPtrW(window, GWL_STYLE) & WS_MAXIMIZEBOX) != 0;
+}
+
+// Puts a window maximized on a screen, and in front.
+void bringToScreen(HWND window, HMONITOR monitor) {
     if (IsHungAppWindow(window)) return;
     if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
 
-    SwapList list;
-    EnumDisplayMonitors(nullptr, nullptr, collectScreen, reinterpret_cast<LPARAM>(&list));
-    const Screen& mainScreen = list.screens[0];
-    Screen from;
-    from.monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info = {};
-    info.cbSize = sizeof(info);
-    if (mainScreen.monitor && from.monitor != mainScreen.monitor && GetMonitorInfoW(from.monitor, &info)) {
-        from.all = info.rcMonitor;
-        from.work = info.rcWork;
-        moveToScreen(window, from, mainScreen);
+    Screen from, to;
+    if (readScreen(monitor, to)) {
+        HMONITOR now = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        if (now != monitor && readScreen(now, from)) moveToScreen(window, from, to);
+        if (canMaximize(window) && !coversScreen(window, to) && !IsZoomed(window)) ShowWindow(window, SW_MAXIMIZE);
     }
-
-    RECT r = {};
-    GetWindowRect(window, &r);
-    bool coversAll = r.left <= mainScreen.all.left && r.top <= mainScreen.all.top &&
-                     r.right >= mainScreen.all.right && r.bottom >= mainScreen.all.bottom;
-    bool canMaximize = (GetWindowLongPtrW(window, GWL_STYLE) & WS_MAXIMIZEBOX) != 0;
-    if (canMaximize && !coversAll && !IsZoomed(window)) ShowWindow(window, SW_MAXIMIZE);
     activateWindow(window);
+}
+
+// Is this window as big as it gets on this screen?
+bool fillsScreen(HWND window, HMONITOR monitor) {
+    Screen screen;
+    return readScreen(monitor, screen) && (IsZoomed(window) || !canMaximize(window) || coversScreen(window, screen));
 }
 
 // The window of a program. If you're already in it and it has more windows, the
@@ -1586,10 +1680,22 @@ std::wstring currentPath(const std::wstring& path) {
     return best;
 }
 
+// The window you're in, if it's of this program and on this screen.
+HWND activeWindowOf(const std::wstring& path, HMONITOR monitor) {
+    HWND active = GetForegroundWindow();
+    for (HWND window : switchableWindows()) {
+        if (window == active && sameProgram(windowProgram(window), path) &&
+            MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) == monitor) return window;
+    }
+    return nullptr;
+}
+
 struct SwitchRequest {
     HWND window;       // go to this window,
     std::wstring path; // or else to this program,
-};                     // or if both are empty: to the window you had before
+                       // or if both are empty: to the window you had before
+    HMONITOR monitor;  // the screen it should be on
+};
 
 // On its own thread, because other programs can be slow to react.
 DWORD WINAPI switchThread(void* parameter) {
@@ -1605,7 +1711,13 @@ DWORD WINAPI switchThread(void* parameter) {
             break;
         }
     } else {
-        HWND window = request->window ? request->window : findProgramWindow(request->path, false);
+        HWND window = request->window;
+        bool minimize = false;
+        if (!window) { // you pressed its keybind
+            window = activeWindowOf(request->path, request->monitor);
+            minimize = window && fillsScreen(window, request->monitor); // pressed again
+        }
+        if (!window) window = findProgramWindow(request->path, false);
         if (!window) {
             ShellExecuteW(nullptr, L"open", currentPath(request->path).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             for (int i = 0; i < 75 && !window; i++) { // give it 15 seconds to open
@@ -1613,7 +1725,11 @@ DWORD WINAPI switchThread(void* parameter) {
                 window = findProgramWindow(request->path, true);
             }
         }
-        if (window) bringToMain(window);
+        if (minimize) {
+            if (!IsHungAppWindow(window)) ShowWindow(window, SW_MINIMIZE);
+        } else if (window) {
+            bringToScreen(window, request->monitor);
+        }
     }
     CoUninitialize();
     delete request;
@@ -1623,7 +1739,10 @@ DWORD WINAPI switchThread(void* parameter) {
 
 void switchTo(HWND window, const std::wstring& path) {
     if (g_switching.exchange(true)) return; // still busy with the last one
-    auto* request = new SwitchRequest{window, path};
+    POINT mouse = {};
+    GetCursorPos(&mouse);
+    // Look now, because you can move the mouse while a program is still opening.
+    auto* request = new SwitchRequest{window, path, MonitorFromPoint(mouse, MONITOR_DEFAULTTOPRIMARY)};
     HANDLE thread = CreateThread(nullptr, 0, switchThread, request, 0, nullptr);
     if (thread) {
         CloseHandle(thread);
@@ -1991,6 +2110,8 @@ std::string g_clientId;
 std::string g_refreshToken;
 std::string g_playRequest; // the playlist you clicked
 HANDLE g_queueWork = nullptr;
+std::atomic<bool> g_moreAllowed{true};   // false = you connected before CTools could show all playlists
+std::atomic<bool> g_justConnected{false}; // then get all playlists again, without waiting
 std::atomic<int> g_playlistStatus{0};     // what Spotify answered about them: 200 = OK, 0 = not asked
 std::atomic<bool> g_loggingIn{false};
 
@@ -2000,6 +2121,7 @@ struct QueueResult {
     QueueState state = QueueState::Failed;
     QueuedSong current;
     std::vector<QueuedSong> songs;
+    std::wstring playlist; // the name of the one that is playing, or empty
 };
 
 constexpr size_t MAX_COVERS = 30; // how many we keep
@@ -2103,6 +2225,8 @@ std::string askToken(const std::string& body, int& status) {
     Json root;
     if (status != 200 || !JsonReader(answer).read(root)) return "";
     if (!root["refresh_token"].text.empty()) saveRefreshToken(root["refresh_token"].text);
+    const std::string& allowed = root["scope"].text;
+    g_moreAllowed = allowed.empty() || allowed.find("playlist-read-private") != std::string::npos;
     return root["access_token"].text;
 }
 
@@ -2162,7 +2286,7 @@ struct Playlist {
     std::wstring name;
 };
 
-constexpr size_t MAX_PLAYLISTS = 5;
+constexpr size_t MAX_PLAYLISTS = 5; // how many you played last we remember
 
 std::vector<Playlist> loadPlaylists() {
     std::vector<Playlist> playlists;
@@ -2218,6 +2342,38 @@ bool updatePlaylists(std::vector<Playlist>& playlists, const std::string& answer
     }
     playlists = updated;
     return changed;
+}
+
+// Gets one page of your own and saved playlists. Returns how many were on it.
+size_t readLibrary(const std::string& answer, std::vector<Playlist>& library) {
+    Json root;
+    if (!JsonReader(answer).read(root)) return 0;
+    for (const Json& item : root["items"].items) {
+        std::string id = playlistId("spotify:playlist:" + item["id"].text);
+        if (!id.empty()) library.push_back({id, widen(item["name"].text)});
+    }
+    return root["items"].items.size();
+}
+
+// The ones you played last come first, and then the rest in Spotify's order.
+std::vector<Playlist> allPlaylists(const std::vector<Playlist>& played, const std::vector<Playlist>& library) {
+    std::vector<Playlist> all = played;
+    for (const Playlist& playlist : library) {
+        bool known = false;
+        for (size_t i = 0; i < played.size(); i++) {
+            if (played[i].id != playlist.id) continue;
+            known = true;
+            if (!playlist.name.empty()) all[i].name = playlist.name; // you may have renamed it
+        }
+        if (!known) all.push_back(playlist);
+    }
+    return all;
+}
+
+bool samePlaylists(const std::vector<Playlist>& a, const std::vector<Playlist>& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const Playlist& x, const Playlist& y) {
+        return x.id == y.id && x.name == y.name;
+    });
 }
 
 // The Spotify app on this PC, or an empty text if Spotify doesn't see it.
@@ -2303,16 +2459,41 @@ HBITMAP downloadCover(const std::string& address) {
 
 // ---------- the thread that talks to Spotify ----------
 
+// The name of the playlist that is playing, or an empty text. "known" are the ones
+// we have a name of, and "asked" remembers the names of others.
+std::wstring playingFrom(SpotifySession& session, const std::vector<Playlist>& known, std::vector<Playlist>& asked) {
+    std::string answer;
+    Json player;
+    if (session.ask(L"GET", "/v1/me/player", "", answer) != 200 || !JsonReader(answer).read(player)) return L"";
+    const std::string id = playlistId(player["context"]["uri"].text);
+    if (id.empty()) return L""; // an album, an artist or your liked songs
+    for (const std::vector<Playlist>* list : {&known, static_cast<const std::vector<Playlist>*>(&asked)}) {
+        for (const Playlist& playlist : *list) {
+            if (playlist.id == id && !playlist.name.empty()) return playlist.name;
+        }
+    }
+    int status = session.ask(L"GET", "/v1/playlists/" + id + "?fields=name", "", answer);
+    if (status != 200 && status != 404) return L""; // try again next time
+    Json details;
+    std::wstring name;
+    if (status == 200 && JsonReader(answer).read(details)) name = widen(details["name"].text);
+    if (name.empty()) name = L"Playlist by Spotify"; // it hides the names of some it makes itself
+    asked.push_back({id, name});
+    return name;
+}
+
 DWORD WINAPI queueThread(void*) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     SpotifySession session;
     std::vector<Playlist> playlists = loadPlaylists();
     std::vector<std::string> covers; // the addresses of the covers we already sent
-    ULONGLONG checkedAt = 0;
+    std::vector<Playlist> library, shown = playlists, asked;
+    ULONGLONG checkedAt = 0, libraryAt = 0;
     while (true) {
         WaitForSingleObject(g_queueWork, INFINITE);
         ResetEvent(g_queueWork);
         bool connected = session.begin();
+        if (g_justConnected.exchange(false)) checkedAt = libraryAt = 0;
 
         AcquireSRWLockExclusive(&g_spotifyLock);
         std::string play;
@@ -2320,6 +2501,7 @@ DWORD WINAPI queueThread(void*) {
         ReleaseSRWLockExclusive(&g_spotifyLock);
         if (!play.empty()) {
             if (connected) startPlaylist(session, play);
+            SetEvent(g_queueWork); // now get its songs
             continue;
         }
 
@@ -2328,6 +2510,7 @@ DWORD WINAPI queueThread(void*) {
         if (connected && session.ask(L"GET", "/v1/me/player/queue", "", answer) == 200) {
             result->state = QueueState::Ready;
             result->songs = songsFromQueue(answer, result->current);
+            result->playlist = playingFrom(session, shown, asked);
         } else {
             result->state = session.state;
         }
@@ -2359,18 +2542,38 @@ DWORD WINAPI queueThread(void*) {
             checkedAt = GetTickCount64();
             changed = updatePlaylists(playlists, answer) || changed;
         }
-        for (Playlist& playlist : playlists) {
-            if (!playlist.name.empty()) continue;
-            Json details;
-            if (session.ask(L"GET", "/v1/playlists/" + playlist.id + "?fields=name", "", answer) == 200 &&
-                JsonReader(answer).read(details)) playlist.name = widen(details["name"].text);
-            // Spotify hides the names of some playlists it makes itself.
-            if (playlist.name.empty()) playlist.name = L"Playlist by Spotify";
-            changed = true;
+        // All your playlists, at most once every 5 minutes. A page has 50 of them.
+        if (libraryAt == 0 || GetTickCount64() - libraryAt >= 5 * 60 * 1000) {
+            std::vector<Playlist> fresh;
+            bool complete = false;
+            for (int page = 0; page < 20 && !complete; page++) {
+                if (session.ask(L"GET", "/v1/me/playlists?limit=50&offset=" + std::to_string(page * 50), "", answer) != 200) break;
+                complete = readLibrary(answer, fresh) < 50;
+            }
+            if (complete || !fresh.empty()) {
+                library = fresh;
+                libraryAt = GetTickCount64();
+            }
         }
-        if (!changed) continue;
-        savePlaylists(playlists);
-        auto* copy = new std::vector<Playlist>(playlists);
+
+        std::vector<Playlist> all = allPlaylists(playlists, library);
+        for (size_t i = 0; i < playlists.size(); i++) {
+            std::wstring& name = all[i].name;
+            Json details;
+            if (name.empty() &&
+                session.ask(L"GET", "/v1/playlists/" + playlists[i].id + "?fields=name", "", answer) == 200 &&
+                JsonReader(answer).read(details)) name = widen(details["name"].text);
+            // Spotify hides the names of some playlists it makes itself.
+            if (name.empty()) name = L"Playlist by Spotify";
+            if (name != playlists[i].name) {
+                playlists[i].name = name;
+                changed = true;
+            }
+        }
+        if (changed) savePlaylists(playlists);
+        if (!changed && samePlaylists(all, shown)) continue;
+        shown = all;
+        auto* copy = new std::vector<Playlist>(all);
         if (!PostMessageW(g_window, WM_PLAYLISTS, 0, reinterpret_cast<LPARAM>(copy))) delete copy;
     }
 }
@@ -2471,7 +2674,8 @@ bool logIn(const std::string& client) {
         if (bind(server, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 && listen(server, 5) == 0) {
             std::string url = "https://accounts.spotify.com/authorize?response_type=code&client_id=" + client +
                               "&scope=user-read-playback-state%20user-read-currently-playing"
-                              "%20user-read-recently-played%20user-modify-playback-state&redirect_uri=" + REDIRECT +
+                              "%20user-read-recently-played%20user-modify-playback-state"
+                              "%20playlist-read-private%20playlist-read-collaborative&redirect_uri=" + REDIRECT +
                               "&code_challenge_method=S256&code_challenge=" + base64Url(hash, 32) + "&state=" + state;
             ShellExecuteW(nullptr, L"open", widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             code = waitForBrowser(server, state);
@@ -2696,7 +2900,7 @@ void leaveSearch() {
 void drawSearch(HDC dc) {
     static HFONT font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                                     CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160);
+    const COLORREF normal = g_settings.textColor, grey = dimText(160);
     fill(dc, {0, 0, MIXER_WIDTH, searchHeight()}, RGB(24, 24, 24));
     fill(dc, {10, 7, MIXER_WIDTH - 10, 37}, RGB(45, 45, 45));
     SetBkMode(dc, TRANSPARENT);
@@ -2711,7 +2915,7 @@ void drawSearch(HDC dc) {
         const std::wstring& path = g_results[i].path;
         std::wstring name = fileName(path);
         if (i == g_resultRow) fill(dc, {6, y + 1, MIXER_WIDTH - 6, y + SEARCH_ROW - 1}, RGB(60, 60, 60));
-        drawText(dc, font, white, name.empty() ? path.c_str() : name.c_str(), {16, y, 210, y + SEARCH_ROW}, DT_LEFT | DT_VCENTER);
+        drawText(dc, font, normal, name.empty() ? path.c_str() : name.c_str(), {16, y, 210, y + SEARCH_ROW}, DT_LEFT | DT_VCENTER);
         drawText(dc, font, grey, path.c_str(), {220, y, MIXER_WIDTH - 14, y + SEARCH_ROW}, DT_LEFT | DT_VCENTER);
     }
 }
@@ -2737,7 +2941,7 @@ LRESULT CALLBACK searchBoxProc(HWND box, UINT message, WPARAM wParam, LPARAM lPa
             area.left += 3; // next to the cursor
             SetBkMode(dc, TRANSPARENT);
             HGDIOBJ oldFont = GetCurrentObject(dc, OBJ_FONT);
-            drawText(dc, searchFont(), RGB(140, 140, 140), L"Search everything on this PC", area, DT_LEFT);
+            drawText(dc, searchFont(), dimText(140), L"Search everything on this PC", area, DT_LEFT);
             SelectObject(dc, oldFont);
             ReleaseDC(box, dc);
         }
@@ -2769,7 +2973,7 @@ LRESULT CALLBACK searchProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     case WM_CTLCOLOREDIT: { // the colors of the text box
         static HBRUSH background = CreateSolidBrush(RGB(45, 45, 45));
-        SetTextColor(reinterpret_cast<HDC>(wParam), RGB(255, 255, 255));
+        SetTextColor(reinterpret_cast<HDC>(wParam), g_settings.textColor);
         SetBkColor(reinterpret_cast<HDC>(wParam), RGB(45, 45, 45));
         return reinterpret_cast<LRESULT>(background);
     }
@@ -2831,6 +3035,7 @@ void createSearch(HINSTANCE instance) {
 constexpr int LISTS_WIDTH = 400;
 constexpr int SPOTIFY_WIDTH = OVERLAY_WIDTH;
 constexpr int PLAYLISTS_TOP = 242; // where the first playlist is
+constexpr int VISIBLE_PLAYLISTS = 8; // scroll to see more
 constexpr int LIST_ROW = 28;
 constexpr int LIST_HEADING = 30;
 constexpr int MENU_MARGIN = 20;
@@ -2849,6 +3054,9 @@ QueuedSong g_queueCurrent;     // what Spotify thinks is playing
 int g_queueTries = 0;
 std::vector<Cover> g_covers;
 std::vector<Playlist> g_playlists;
+std::vector<Playlist> g_newPlaylists; // waits while you're choosing one
+bool g_newPlaylistsWait = false;
+int g_playlistScroll = 0; // which playlist is at the top
 bool g_spotifyShown = false;
 POINT g_spotifyPlace = {}; // its top left corner
 
@@ -2864,7 +3072,8 @@ int rowsIn(int panel) {
 }
 
 int spotifyHeight() {
-    int rows = static_cast<int>(g_playlists.size());
+    if (!g_mixerOpen && !g_settings.overlayMore) return OVERLAY_HEIGHT; // only the song
+    int rows = (std::min)(static_cast<int>(g_playlists.size()), VISIBLE_PLAYLISTS);
     if (g_playlistStatus != 0 && rows == 0) rows = 1; // a line that says why
     if (rows > 0) return PLAYLISTS_TOP + rows * LIST_ROW + 8;
     // Without a connection, a skip shows only the song. The menu explains the rest.
@@ -2923,7 +3132,7 @@ HFONT menuFont(bool bold) {
 }
 
 void drawLists(HDC dc) {
-    const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160), green = RGB(30, 215, 96);
+    const COLORREF normal = g_settings.textColor, grey = dimText(160), green = RGB(30, 215, 96);
     const int right = LISTS_WIDTH - 14;
     const UINT leftAlign = DT_LEFT | DT_VCENTER, rightAlign = DT_RIGHT | DT_VCENTER;
     fill(dc, {0, 0, LISTS_WIDTH, listsHeight()}, RGB(24, 24, 24));
@@ -2943,13 +3152,13 @@ void drawLists(HDC dc) {
             if (folders) {
                 const std::wstring& path = g_folderRows[i];
                 std::wstring name = fileName(path);
-                drawText(dc, menuFont(false), white, name.empty() ? path.c_str() : name.c_str(),
+                drawText(dc, menuFont(false), normal, name.empty() ? path.c_str() : name.c_str(),
                          {14, y, 190, y + LIST_ROW}, leftAlign);
                 drawText(dc, menuFont(false), grey, path.c_str(), {200, y, right, y + LIST_ROW}, leftAlign);
             } else {
                 const OpenWindow& row = g_windowRows[i];
                 if (row.icon) DrawIconEx(dc, 14, y + 6, row.icon, 16, 16, 0, nullptr, DI_NORMAL);
-                drawText(dc, menuFont(false), row.window ? white : grey, row.title.c_str(),
+                drawText(dc, menuFont(false), row.window ? normal : grey, row.title.c_str(),
                          {40, y, right - 30, y + LIST_ROW}, leftAlign);
                 BYTE key = keyOf(row.path);
                 if (key) drawText(dc, menuFont(true), green, std::wstring(1, key).c_str(),
@@ -2963,7 +3172,7 @@ void drawLists(HDC dc) {
 }
 
 void drawQueue(HDC dc) {
-    const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160);
+    const COLORREF normal = g_settings.textColor, grey = dimText(160);
     const int right = SPOTIFY_WIDTH - 16;
     const std::vector<QueuedSong> queue = visibleQueue();
     const wchar_t* message = nullptr;
@@ -2977,14 +3186,14 @@ void drawQueue(HDC dc) {
     }
     int y = 130;
     for (const QueuedSong& song : queue) {
-        drawText(dc, menuFont(false), white, song.title.c_str(), {16, y, 206, y + 24}, DT_LEFT | DT_VCENTER);
+        drawText(dc, menuFont(false), normal, song.title.c_str(), {16, y, 206, y + 24}, DT_LEFT | DT_VCENTER);
         drawText(dc, menuFont(false), grey, song.artist.c_str(), {216, y, right, y + 24}, DT_LEFT | DT_VCENTER);
         y += 24;
     }
 }
 
 void drawSpotifyPanel(HDC dc) {
-    const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160), green = RGB(30, 215, 96);
+    const COLORREF normal = g_settings.textColor, grey = dimText(160), green = RGB(30, 215, 96);
     const int right = SPOTIFY_WIDTH - 16;
     fill(dc, {0, 0, SPOTIFY_WIDTH, spotifyHeight()}, RGB(24, 24, 24));
     SetBkMode(dc, TRANSPARENT);
@@ -2998,7 +3207,7 @@ void drawSpotifyPanel(HDC dc) {
     drawText(dc, menuFont(true), green, L"Playlists", {16, PLAYLISTS_TOP - 26, right, PLAYLISTS_TOP}, DT_LEFT | DT_VCENTER);
     int y = PLAYLISTS_TOP;
     if (g_playlists.empty()) {
-        wchar_t why[100] = L"No playlist in your last 50 songs yet";
+        wchar_t why[100] = L"You don't have any playlists yet";
         if (g_playlistStatus == 403) { // this login doesn't allow it
             lstrcpynW(why, L"Click Connect in the settings once more to see these", ARRAYSIZE(why));
         } else if (g_playlistStatus != 200) {
@@ -3006,11 +3215,21 @@ void drawSpotifyPanel(HDC dc) {
         }
         drawText(dc, menuFont(false), grey, why, {16, y, right, y + LIST_ROW}, DT_LEFT | DT_VCENTER);
     }
-    for (int i = 0; i < static_cast<int>(g_playlists.size()); i++, y += LIST_ROW) {
+    if (!g_moreAllowed && !g_playlists.empty()) {
+        drawText(dc, menuFont(false), grey, L"Connect again in the settings to see all",
+                 {100, PLAYLISTS_TOP - 26, right, PLAYLISTS_TOP}, DT_RIGHT | DT_VCENTER);
+    }
+    const int total = static_cast<int>(g_playlists.size());
+    if (total > VISIBLE_PLAYLISTS) { // a scroll bar
+        const int height = VISIBLE_PLAYLISTS * LIST_ROW;
+        const int top = y + height * g_playlistScroll / total;
+        fill(dc, {SPOTIFY_WIDTH - 5, top, SPOTIFY_WIDTH - 2, top + height * VISIBLE_PLAYLISTS / total}, RGB(110, 110, 110));
+    }
+    for (int i = g_playlistScroll; i < (std::min)(total, g_playlistScroll + VISIBLE_PLAYLISTS); i++, y += LIST_ROW) {
         if (g_panel == PANEL_PLAYLISTS && g_row == i) {
             fill(dc, {6, y + 1, SPOTIFY_WIDTH - 6, y + LIST_ROW - 1}, RGB(60, 60, 60));
         }
-        drawText(dc, menuFont(false), white, g_playlists[i].name.c_str(), {16, y, right, y + LIST_ROW}, DT_LEFT | DT_VCENTER);
+        drawText(dc, menuFont(false), normal, g_playlists[i].name.c_str(), {16, y, right, y + LIST_ROW}, DT_LEFT | DT_VCENTER);
     }
 }
 
@@ -3036,12 +3255,15 @@ void createMenu(HINSTANCE instance) {
     g_lists = createTopWindow(instance, L"CToolsLists", listsProc, LISTS_WIDTH, 100);
     g_spotifyPanel = createTopWindow(instance, L"CToolsSpotify", spotifyProc, SPOTIFY_WIDTH, 100);
     g_playlists = loadPlaylists();
-    if (!g_refreshToken.empty()) g_queueState = QueueState::Loading;
     g_menuWork = CreateEventW(nullptr, FALSE, FALSE, nullptr); // switches itself off
     g_queueWork = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     for (LPTHREAD_START_ROUTINE work : {menuThread, queueThread}) {
         HANDLE thread = g_menuWork && g_queueWork ? CreateThread(nullptr, 0, work, nullptr, 0, nullptr) : nullptr;
         if (thread) CloseHandle(thread); // the thread itself keeps running
+    }
+    if (!g_refreshToken.empty() && g_queueWork) { // get everything now, so the menu is complete at once
+        g_queueState = QueueState::Loading;
+        SetEvent(g_queueWork);
     }
 }
 
@@ -3056,8 +3278,27 @@ void showPanel(HWND window, int left, int top, int width, int height) {
     InvalidateRect(window, nullptr, FALSE);
 }
 
+// Keeps the scroll position within the list.
+void scrollPlaylists(int first) {
+    g_playlistScroll = (std::max)(0, (std::min)(first, static_cast<int>(g_playlists.size()) - VISIBLE_PLAYLISTS));
+    if (g_spotifyShown) InvalidateRect(g_spotifyPanel, nullptr, FALSE);
+}
+
+// Which playlist is at this height in the panel, or -1.
+int playlistAt(int y) {
+    int line = y >= PLAYLISTS_TOP ? (y - PLAYLISTS_TOP) / LIST_ROW : -1;
+    int row = line + g_playlistScroll;
+    return line >= 0 && line < VISIBLE_PLAYLISTS && row < rowsIn(PANEL_PLAYLISTS) ? row : -1;
+}
+
 void showSpotify(int left, int top) {
     if (!g_spotifyPanel) return;
+    if (g_newPlaylistsWait && g_panel != PANEL_PLAYLISTS) {
+        g_playlists = g_newPlaylists;
+        g_newPlaylistsWait = false;
+        scrollPlaylists(g_playlistScroll);
+    }
+    if (!g_spotifyShown) g_playlistScroll = 0;
     g_spotifyPlace = {left, top};
     showPanel(g_spotifyPanel, left, top, SPOTIFY_WIDTH, spotifyHeight());
     g_spotifyShown = true;
@@ -3066,7 +3307,7 @@ void showSpotify(int left, int top) {
 void showSpotifyInMenu() { showSpotify(g_mixerMonitor.left + MENU_MARGIN, menuTop()); }
 
 void stopUnusedHook() {
-    bool needed = g_mixerOpen || !g_appKeys.empty(); // are there keybinds with mouse buttons?
+    bool needed = g_mixerOpen || switchButtonWanted(); // are there keybinds with mouse buttons?
     for (WORD keybind : g_mouseBinds) needed = needed || keybind != 0;
     if (!needed) stopMouseHook();
 }
@@ -3110,6 +3351,9 @@ void selectRow(int panel, int row) {
         g_panel = panel;
         g_row = row;
         g_wheelRest = 0;
+        // Keep it in sight.
+        if (panel == PANEL_PLAYLISTS && row < g_playlistScroll) scrollPlaylists(row);
+        if (panel == PANEL_PLAYLISTS && row >= g_playlistScroll + VISIBLE_PLAYLISTS) scrollPlaylists(row - VISIBLE_PLAYLISTS + 1);
         redrawMenu();
     }
     updateEnter();
@@ -3228,7 +3472,8 @@ void updateHover() {
         }
     } else if (!inside && g_spotifyShown && within(g_spotifyPlace.x, SPOTIFY_WIDTH, spotifyHeight())) {
         inside = true;
-        if (y >= PLAYLISTS_TOP) { panel = PANEL_PLAYLISTS; row = (y - PLAYLISTS_TOP) / LIST_ROW; }
+        row = playlistAt(y);
+        if (row >= 0) panel = PANEL_PLAYLISTS;
     }
     if (row >= rowsIn(panel)) panel = row = -1;
     if (inside) g_mixerUsedAt = GetTickCount64(); // stays open while you point at it
@@ -3253,10 +3498,10 @@ void overlayTick() {
     bool inside = GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING) &&
                   x >= 0 && x < SPOTIFY_WIDTH && y >= 0 && y < spotifyHeight();
     if (inside) SetTimer(g_window, OVERLAY_TIMER, OVERLAY_TIME, nullptr); // stays while you point at it
-    if (inside && y >= PLAYLISTS_TOP) row = (y - PLAYLISTS_TOP) / LIST_ROW;
-    if (row >= rowsIn(PANEL_PLAYLISTS)) row = -1;
-    if (row >= 0) startMouseHook(); // to get the click
+    if (inside) row = playlistAt(y);
+    if (row >= 0) startMouseHook(); // to get clicks and scrolling
     g_mousePanel = row >= 0 ? PANEL_PLAYLISTS : -1;
+    g_ctrlSelected = false;
     g_mouseRow = row;
     selectRow(g_mousePanel, row);
 }
@@ -3284,7 +3529,8 @@ void changeVolume(MixerApp& app, int steps) {
 }
 
 bool menuWheel(int delta) {
-    if (!g_mixerOpen || g_row < 0 || g_row >= rowsIn(g_panel)) return false;
+    if (!g_mixerOpen && (!g_spotifyShown || g_mousePanel != PANEL_PLAYLISTS)) return false;
+    if (g_row < 0 || g_row >= rowsIn(g_panel)) return false;
     g_mixerUsedAt = GetTickCount64();
     g_wheelRest += delta;
     int steps = g_wheelRest / WHEEL_DELTA;
@@ -3292,6 +3538,13 @@ bool menuWheel(int delta) {
     if (steps == 0) return true;
     if (g_panel == PANEL_VOLUME) {
         changeVolume(g_mixerRows[g_row], steps);
+        return true;
+    }
+    if (g_panel == PANEL_PLAYLISTS && !g_ctrlSelected) { // the list moves under your mouse
+        int line = g_row - g_playlistScroll;
+        scrollPlaylists(g_playlistScroll - steps * 2);
+        g_mouseRow = g_playlistScroll + line;
+        selectRow(PANEL_PLAYLISTS, g_mouseRow);
         return true;
     }
     if (g_panel == PANEL_SEARCH) {
@@ -3360,14 +3613,17 @@ void openRow(int panel, int row) {
         g_playRequest = g_playlists[row].id;
         ReleaseSRWLockExclusive(&g_spotifyLock);
         SetEvent(g_queueWork);
+        const RECT screen = g_mixerOpen ? g_mixerMonitor : g_overlayScreen;
+        closeMenu();
+        showChosenPlaylist(screen); // so you see which song it starts with
+        return;
     } else {
         return;
     }
-    if (g_mixerOpen) closeMenu();
-    else hideOverlay();
+    closeMenu();
 }
 
-// You pressed a letter, a digit or Tab while holding side button 1.
+// You pressed a letter, a digit or Tab while holding the button.
 void letterPressed(BYTE key) {
     g_letterUsed = true;
     if (key == VK_TAB) {
@@ -3448,6 +3704,7 @@ void queueArrived(const QueueResult& result) {
     g_queueState = result.state;
     g_queue = result.songs;
     g_queueCurrent = result.current;
+    g_fromPlaylist = result.playlist;
     // Just after a skip, Spotify's website can still be at the old song.
     if (g_spotifyShown && g_song.title[0] && result.state == QueueState::Ready &&
         result.current.title != g_song.title && g_queueTries < 3) {
@@ -3459,8 +3716,14 @@ void queueArrived(const QueueResult& result) {
 
 void playlistsArrived(const std::vector<Playlist>& playlists) {
     // Don't move the rows while you're choosing one.
-    if (g_spotifyShown && g_panel == PANEL_PLAYLISTS) return;
+    if (g_spotifyShown && g_panel == PANEL_PLAYLISTS) {
+        g_newPlaylists = playlists;
+        g_newPlaylistsWait = true;
+        return;
+    }
+    g_newPlaylistsWait = false;
     g_playlists = playlists;
+    scrollPlaylists(g_playlistScroll);
     if (g_spotifyShown) showSpotify(g_spotifyPlace.x, g_spotifyPlace.y);
 }
 
@@ -3506,7 +3769,7 @@ void continueOpening() {
     if (g_nextTry == 0) g_nextTry = g_openTicks + 6; // window is there, wait 3 seconds
 
     if (isPlaying(spotify) && (g_changedAt == 0 || GetTickCount64() - g_changedAt >= 1500)) {
-        showOverlay(spotify, g_openCommand == Command::Next || g_openCommand == Command::Previous);
+        showOverlay(spotify, g_openCommand == Command::Next || g_openCommand == Command::Previous ? 1000 : 0);
         if (g_openCommand == Command::Next) sendToSpotify(spotify, APPCOMMAND_MEDIA_NEXTTRACK);
         if (g_openCommand == Command::Previous) sendToSpotify(spotify, APPCOMMAND_MEDIA_PREVIOUSTRACK);
         stopOpening();
@@ -3533,7 +3796,7 @@ void run(Command command) {
         return;
     }
 
-    showOverlay(spotify, command == Command::Next || command == Command::Previous);
+    showOverlay(spotify, command == Command::Next || command == Command::Previous ? 1000 : 0);
     switch (command) {
     case Command::Toggle:   setPlaying(spotify, !isPlaying(spotify)); break;
     case Command::Play:     setPlaying(spotify, true);  break;
@@ -3541,7 +3804,8 @@ void run(Command command) {
     case Command::Next:     sendToSpotify(spotify, APPCOMMAND_MEDIA_NEXTTRACK); break;
     case Command::Previous: sendToSpotify(spotify, APPCOMMAND_MEDIA_PREVIOUSTRACK); break;
     case Command::Mixer:
-    case Command::Swap:     break; // not for Spotify
+    case Command::Swap:
+    case Command::Hold:     break; // not for Spotify
     }
 }
 
@@ -3866,8 +4130,10 @@ LRESULT CALLBACK keyBoxProc(HWND box, UINT message, WPARAM wParam, LPARAM lParam
 
 // ---------- settings window ----------
 
-HWND g_startupCheck, g_spotifyCheck, g_overlayCheck, g_mixerCheck, g_screenshotsCheck, g_notifyCheck;
+HWND g_startupCheck, g_spotifyCheck, g_overlayCheck, g_overlayMoreCheck, g_mixerCheck, g_screenshotsCheck, g_notifyCheck;
 HWND g_folderBox;
+HWND g_colorExample;
+COLORREF g_chosenColor = 0; // what the settings window shows, not saved yet
 HWND g_clientBox;
 
 void setCheck(HWND box, bool on) {
@@ -3886,7 +4152,10 @@ void showSettings() {
     setCheck(g_startupCheck, g_settings.startup);
     setCheck(g_spotifyCheck, g_settings.spotify);
     setCheck(g_overlayCheck, g_settings.overlay);
+    setCheck(g_overlayMoreCheck, g_settings.overlayMore);
     setCheck(g_mixerCheck, g_settings.mixer);
+    g_chosenColor = g_settings.textColor;
+    InvalidateRect(g_colorExample, nullptr, TRUE);
     setCheck(g_screenshotsCheck, g_settings.screenshots);
     setCheck(g_notifyCheck, g_settings.notify);
     SetWindowTextW(g_folderBox, g_settings.folder.c_str());
@@ -3906,6 +4175,19 @@ void warnAbout(int index, const wchar_t* text) {
     wsprintfW(message, L"%s: %s", g_actions[index].label, text);
     warn(message);
     SetFocus(g_actions[index].keyBox);
+}
+
+void chooseColor() {
+    static COLORREF own[16] = {}; // the "custom colors" in the window that opens
+    CHOOSECOLORW info = {};
+    info.lStructSize = sizeof(info);
+    info.hwndOwner = g_window;
+    info.rgbResult = g_chosenColor;
+    info.lpCustColors = own;
+    info.Flags = CC_RGBINIT | CC_FULLOPEN;
+    if (!ChooseColorW(&info)) return; // cancelled
+    g_chosenColor = info.rgbResult;
+    InvalidateRect(g_colorExample, nullptr, TRUE);
 }
 
 void browseFolder() {
@@ -3993,12 +4275,20 @@ bool checkKeybinds(const WORD (&chosen)[ACTION_COUNT], const Settings& settings)
     for (int i = 0; i < ACTION_COUNT; i++) {
         if (chosen[i] == 0) continue; // empty box: this action gets no keybind
         if (i < MIXER_ACTION) anySpotify = true;
+        if (i == HOLD_ACTION && (HIBYTE(chosen[i]) & (HOTKEYF_CONTROL | HOTKEYF_SHIFT | HOTKEYF_ALT))) {
+            warnAbout(i, L"use one key or mouse button, without Ctrl, Shift or Alt.");
+            return false;
+        }
         if (blocksTyping(chosen[i])) {
-            warnAbout(i, L"you could no longer use that key or button normally.\n"
-                         L"Add Ctrl or Alt, or pick something like F8.");
+            warnAbout(i, i == HOLD_ACTION ? L"you could no longer use that key or button normally.\n"
+                                              L"Pick a side button or something like F8."
+                                            : L"you could no longer use that key or button normally.\n"
+                                              L"Add Ctrl or Alt, or pick something like F8.");
             return false;
         }
         for (int j = 0; j < i; j++) {
+            // A mouse button can do both: its action happens when you let go without a letter.
+            if (i == HOLD_ACTION && isMouseButton(LOBYTE(chosen[i]))) continue;
             if (chosen[j] == chosen[i]) {
                 warnAbout(i, L"you already use that keybind for something else.");
                 return false;
@@ -4025,7 +4315,9 @@ void saveSettings() {
     changed.startup     = isChecked(g_startupCheck);
     changed.spotify     = isChecked(g_spotifyCheck);
     changed.overlay     = isChecked(g_overlayCheck);
+    changed.overlayMore = isChecked(g_overlayMoreCheck);
     changed.mixer       = isChecked(g_mixerCheck);
+    changed.textColor   = g_chosenColor;
     changed.screenshots = isChecked(g_screenshotsCheck);
     changed.notify      = isChecked(g_notifyCheck);
     wchar_t folder[MAX_PATH] = L"";
@@ -4089,14 +4381,14 @@ void createControls(HWND window) {
         return control;
     };
 
-    add(L"BUTTON", L"Spotify", BS_GROUPBOX, 10, 8, 320, 304, 0);
+    add(L"BUTTON", L"Spotify", BS_GROUPBOX, 10, 8, 320, 326, 0);
     g_spotifyCheck = add(L"BUTTON", L"Use these keybinds", BS_AUTOCHECKBOX | WS_TABSTOP,
                          22, 28, 290, 20, 0);
     add(L"STATIC", L"Click a box, then press a key or mouse button.", 0, 22, 52, 290, 18, 0);
     int y = 72;
-    auto addKeyBox = [&](int action, const wchar_t* label, int top) {
-        add(L"STATIC", label, 0, 22, top + 4, 90, 18, 0);
-        HWND box = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP, 116, top, 200, 24, ID_KEYBOX + action);
+    auto addKeyBox = [&](int action, const wchar_t* label, int top, int left = 22) {
+        add(L"STATIC", label, 0, left, top + 4, 90, 18, 0);
+        HWND box = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP, left + 94, top, 200, 24, ID_KEYBOX + action);
         g_editProc = reinterpret_cast<WNDPROC>(
             SetWindowLongPtrW(box, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(keyBoxProc)));
         g_actions[action].keyBox = box;
@@ -4104,30 +4396,36 @@ void createControls(HWND window) {
     for (int i = 0; i < MIXER_ACTION; i++, y += 32) addKeyBox(i, g_actions[i].label, y);
     g_overlayCheck = add(L"BUTTON", L"Show the song when you skip or pause", BS_AUTOCHECKBOX | WS_TABSTOP,
                          22, 233, 290, 20, 0);
-    add(L"STATIC", L"Spotify Client ID, for the next songs and playlists:", 0, 22, 258, 290, 18, 0);
-    g_clientBox = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 22, 277, 210, 24, 0);
-    add(L"BUTTON", L"Connect", WS_TABSTOP, 240, 276, 76, 26, ID_CONNECT);
+    g_overlayMoreCheck = add(L"BUTTON", L"Also show the next songs and playlists", BS_AUTOCHECKBOX | WS_TABSTOP,
+                             38, 255, 274, 20, 0);
+    add(L"STATIC", L"Spotify Client ID, for the next songs and playlists:", 0, 22, 280, 290, 18, 0);
+    g_clientBox = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 22, 299, 210, 24, 0);
+    add(L"BUTTON", L"Connect", WS_TABSTOP, 240, 298, 76, 26, ID_CONNECT);
 
-    add(L"BUTTON", L"CTools menu", BS_GROUPBOX, 10, 320, 320, 82, 0);
+    // The second column.
+    add(L"BUTTON", L"CTools menu", BS_GROUPBOX, 340, 8, 320, 146, 0);
     g_mixerCheck = add(L"BUTTON", L"Volumes, search, folders, windows and Spotify",
-                       BS_AUTOCHECKBOX | WS_TABSTOP, 22, 340, 290, 20, 0);
-    addKeyBox(MIXER_ACTION, L"Open / close", 366);
+                       BS_AUTOCHECKBOX | WS_TABSTOP, 352, 28, 290, 20, 0);
+    addKeyBox(MIXER_ACTION, L"Open / close", 54, 352);
+    addKeyBox(HOLD_ACTION, g_actions[HOLD_ACTION].label, 86, 352);
+    add(L"BUTTON", L"Text color...", WS_TABSTOP, 352, 117, 90, 26, ID_COLOR);
+    g_colorExample = add(L"STATIC", L"Your text", SS_CENTER | SS_CENTERIMAGE, 446, 118, 200, 24, 0);
 
-    add(L"BUTTON", L"Swap everything on your two screens", BS_GROUPBOX, 10, 410, 320, 52, 0);
-    addKeyBox(SWAP_ACTION, L"Swap", 429);
+    add(L"BUTTON", L"Swap everything on your two screens", BS_GROUPBOX, 340, 162, 320, 52, 0);
+    addKeyBox(SWAP_ACTION, L"Swap", 181, 352);
 
-    add(L"BUTTON", L"Screenshots", BS_GROUPBOX, 10, 470, 320, 106, 0);
+    add(L"BUTTON", L"Screenshots", BS_GROUPBOX, 340, 222, 320, 112, 0);
     g_screenshotsCheck = add(L"BUTTON", L"Save screenshots automatically",
-                             BS_AUTOCHECKBOX | WS_TABSTOP, 22, 490, 290, 20, 0);
+                             BS_AUTOCHECKBOX | WS_TABSTOP, 352, 242, 290, 20, 0);
     g_notifyCheck = add(L"BUTTON", L"Show a notification", BS_AUTOCHECKBOX | WS_TABSTOP,
-                        22, 514, 290, 20, 0);
-    g_folderBox = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 22, 541, 210, 24, 0);
-    add(L"BUTTON", L"Browse...", WS_TABSTOP, 240, 540, 76, 26, ID_BROWSE);
+                        352, 266, 290, 20, 0);
+    g_folderBox = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 352, 295, 210, 24, 0);
+    add(L"BUTTON", L"Browse...", WS_TABSTOP, 570, 294, 76, 26, ID_BROWSE);
 
     g_startupCheck = add(L"BUTTON", L"Run at startup", BS_AUTOCHECKBOX | WS_TABSTOP,
-                         14, 588, 130, 20, 0);
-    add(L"BUTTON", L"Save", BS_DEFPUSHBUTTON | WS_TABSTOP, 160, 585, 80, 26, ID_SAVE);
-    add(L"BUTTON", L"Cancel", WS_TABSTOP, 250, 585, 80, 26, ID_CANCEL);
+                         14, 348, 130, 20, 0);
+    add(L"BUTTON", L"Save", BS_DEFPUSHBUTTON | WS_TABSTOP, 490, 345, 80, 26, ID_SAVE);
+    add(L"BUTTON", L"Cancel", WS_TABSTOP, 580, 345, 80, 26, ID_CANCEL);
 }
 
 // ---------- window messages ----------
@@ -4147,6 +4445,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         int index = static_cast<int>(wParam);
         if (index == ENTER_ID) {
             openRow(g_panel, g_row);
+            return 0;
+        }
+        if (index == HOLD_ACTION) { // a keyboard key; a mouse button goes through the hook
+            startLetters();
+            SetTimer(window, HOLD_TIMER, 15, nullptr);
             return 0;
         }
         if (index >= LETTER_ID) {
@@ -4180,6 +4483,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             SetEvent(g_queueWork);
         }
         else if (wParam == MIXER_TIMER) menuTick();
+        else if (wParam == HOLD_TIMER) {
+            if (GetAsyncKeyState(g_holdKey) & 0x8000) return 0; // still down
+            KillTimer(window, HOLD_TIMER);
+            stopLetters();
+        }
         else if (!modifierHeld()) {
             KillTimer(window, TIMER_ID);
             pressPending();
@@ -4201,9 +4509,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
 
     case WM_RELEASED: { // wParam is the mouse button, lParam the index of its action
-        bool switched = wParam == SWITCH_BUTTON && g_letterUsed;
-        if (wParam == SWITCH_BUTTON) {
-            if (!g_swallowed[SWITCH_BUTTON]) stopLetters();
+        bool switched = wParam == g_holdKey && g_letterUsed;
+        if (wParam == g_holdKey) {
+            if (!g_swallowed[g_holdKey]) stopLetters();
             g_letterUsed = false;
         }
         if (!switched && lParam >= 0) SendMessageW(window, WM_HOTKEY, lParam, 0); // same route as a key
@@ -4246,9 +4554,19 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
 
+    case WM_CTLCOLORSTATIC: // shows the chosen color on the background of the menu
+        if (reinterpret_cast<HWND>(lParam) == g_colorExample) {
+            static HBRUSH background = CreateSolidBrush(RGB(24, 24, 24));
+            SetTextColor(reinterpret_cast<HDC>(wParam), g_chosenColor);
+            SetBkColor(reinterpret_cast<HDC>(wParam), RGB(24, 24, 24));
+            return reinterpret_cast<LRESULT>(background);
+        }
+        break;
+
     case WM_LOGIN:
+        if (wParam) g_justConnected = true;
         if (wParam && g_queueWork) SetEvent(g_queueWork); // get the queue and playlists right away
-        MessageBoxW(window, wParam ? L"Connected! The CTools menu now shows the next 3 songs and your last playlists."
+        MessageBoxW(window, wParam ? L"Connected! The CTools menu now shows the next 3 songs and your playlists."
                                    : L"Connecting to Spotify didn't work. Check the Client ID and the Redirect URI, and try again.",
                     APP_NAME, MB_OK | (wParam ? UINT{MB_ICONINFORMATION} : UINT{MB_ICONWARNING}));
         return 0;
@@ -4275,6 +4593,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         case ID_CANCEL:   cancelSettings(); break;
         case ID_BROWSE:     browseFolder(); break;
         case ID_CONNECT:    connectSpotify(); break;
+        case ID_COLOR:      chooseColor(); break;
         case MENU_SETTINGS: showSettings(); break;
         case MENU_FOLDER:   openScreenshotFolder(); break;
         case MENU_QUIT:     DestroyWindow(window); break;
@@ -4436,7 +4755,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR commandLine, int) {
     RegisterClassW(&windowClass);
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    RECT size = {0, 0, 340, 622}; // the inside; this adds the title bar and borders
+    RECT size = {0, 0, 670, 381}; // the inside; this adds the title bar and borders
     AdjustWindowRect(&size, style, FALSE);
     g_window = CreateWindowExW(0, windowClass.lpszClassName, APP_NAME,
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
