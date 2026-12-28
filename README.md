@@ -2,7 +2,7 @@
 
 Small Windows tools in one program, written in C++. For Windows 10 and 11.
 
-- **Menu:** one key opens it. Change the volume of each app, search your PC, open recent folders, switch windows and see your Spotify song.
+- **Menu:** one key opens it. Change the volume of each app or mute it with Space, search your PC, open recent folders, switch windows and see your Spotify song.
 - **Window hotkeys:** hold a button of your choice (mouse side button 1 at first) and press a letter to open a program on the screen your mouse is on. Press it again to minimize it.
 - **Spotify keybinds:** play, pause and skip from anywhere. Only Spotify reacts, never your browser.
 - **Swap screens:** swap everything on your two monitors.

@@ -112,13 +112,15 @@ constexpr int MENU_QUIT     = 203;
 
 // ---------- settings ----------
 
+constexpr COLORREF ACCENT_COLOR = RGB(30, 215, 96); // green, until you choose another one
+
 struct Settings {
     bool startup = true;       // start with Windows
     bool spotify = true;       // the Spotify keybinds
     bool overlay = true;       // show the song after using one
     bool overlayMore = true;   // and also the next songs and the playlists
     bool mixer = true;         // the menu
-    COLORREF textColor = RGB(255, 255, 255); // in the menu and the overlay
+    COLORREF accentColor = ACCENT_COLOR; // of the bars and headings in the menu
     bool screenshots = true;   // save screenshots
     bool notify = true;        // show a notification for each one
     std::wstring folder = L"D:\\Screenshots";
@@ -186,8 +188,8 @@ bool writeText(const wchar_t* section, const wchar_t* name, const std::wstring& 
     return WritePrivateProfileStringW(section, name, text.c_str(), SETTINGS_FILE) != 0;
 }
 
-// Colors are saved like on websites: FF6400 is orange. Anything else gives white.
-COLORREF readColor(const wchar_t* section, const wchar_t* name) {
+// Colors are saved like on websites: FF6400 is orange.
+COLORREF readColor(const wchar_t* section, const wchar_t* name, COLORREF standard) {
     wchar_t text[16] = L"";
     GetPrivateProfileStringW(section, name, L"", text, ARRAYSIZE(text), SETTINGS_FILE);
     unsigned value = 0;
@@ -196,9 +198,9 @@ COLORREF readColor(const wchar_t* section, const wchar_t* name) {
         if (*c >= L'0' && *c <= L'9') value = value * 16 + (*c - L'0');
         else if (*c >= L'A' && *c <= L'F') value = value * 16 + (*c - L'A' + 10);
         else if (*c >= L'a' && *c <= L'f') value = value * 16 + (*c - L'a' + 10);
-        else return RGB(255, 255, 255);
+        else return standard;
     }
-    if (digits != 6) return RGB(255, 255, 255);
+    if (digits != 6) return standard;
     return RGB(value >> 16 & 255, value >> 8 & 255, value & 255);
 }
 
@@ -222,7 +224,7 @@ void loadSettings() {
     g_settings.overlay     = readNumber(L"Spotify", L"Overlay", 1) != 0;
     g_settings.overlayMore = readNumber(L"Spotify", L"OverlayMore", 1) != 0;
     g_settings.mixer       = readNumber(L"Mixer", L"Enabled", 1) != 0;
-    g_settings.textColor   = readColor(L"Menu", L"TextColor");
+    g_settings.accentColor = readColor(L"Menu", L"AccentColor", ACCENT_COLOR);
     g_settings.screenshots = readNumber(L"Screenshots", L"Enabled", 1) != 0;
     g_settings.notify      = readNumber(L"Screenshots", L"Notification", 1) != 0;
 
@@ -259,7 +261,7 @@ bool writeSettings() {
         ok = writeText(sectionOf(action), action.settingName, std::to_wstring(action.keybind)) && ok;
     }
     ok = writeText(L"Mixer", L"Enabled", yesNo(g_settings.mixer)) && ok;
-    ok = writeText(L"Menu", L"TextColor", colorToText(g_settings.textColor)) && ok;
+    ok = writeText(L"Menu", L"AccentColor", colorToText(g_settings.accentColor)) && ok;
     ok = writeText(L"Screenshots", L"Enabled", yesNo(g_settings.screenshots)) && ok;
     ok = writeText(L"Screenshots", L"Notification", yesNo(g_settings.notify)) && ok;
     ok = writeText(L"Screenshots", L"Folder", g_settings.folder) && ok;
@@ -869,12 +871,6 @@ void formatTime(LONGLONG time, wchar_t (&text)[32]) {
     wsprintfW(text, L"%d:%02d", seconds / 60, seconds % 60);
 }
 
-// A darker version of the text color, for less important text. 255 = not darker.
-COLORREF dimText(int brightness) {
-    const COLORREF color = g_settings.textColor;
-    return RGB(GetRValue(color) * brightness / 255, GetGValue(color) * brightness / 255, GetBValue(color) * brightness / 255);
-}
-
 void drawText(HDC dc, HFONT font, COLORREF color, const wchar_t* text, RECT area, UINT align) {
     SelectObject(dc, font);
     SetTextColor(dc, color);
@@ -899,7 +895,7 @@ void drawSong(HDC dc) {
                                       CLEARTYPE_QUALITY, 0, L"Segoe UI");
     static HFONT tiny = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                                     CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    const COLORREF normal = g_settings.textColor, grey = dimText(180), green = RGB(30, 215, 96);
+    const COLORREF white = RGB(255, 255, 255), grey = RGB(180, 180, 180), accent = g_settings.accentColor;
     const HBITMAP cover = currentCover();
     const int left = cover ? 14 + COVER_SIZE + 12 : 16, right = OVERLAY_WIDTH - 16;
     // The playlist needs a line, so then the rest moves a little.
@@ -915,15 +911,15 @@ void drawSong(HDC dc) {
         SelectObject(picture, old);
         DeleteDC(picture);
     }
-    drawText(dc, big, normal, g_song.title, {left, top, right, top + 24}, DT_LEFT);
+    drawText(dc, big, white, g_song.title, {left, top, right, top + 24}, DT_LEFT);
     drawText(dc, small_, grey, g_song.artist, {left, artist, right, artist + 19}, DT_LEFT);
-    if (from) drawText(dc, tiny, dimText(150), (L"From: " + g_fromPlaylist).c_str(), {left, 48, right, 65}, DT_LEFT);
+    if (from) drawText(dc, tiny, RGB(150, 150, 150), (L"From: " + g_fromPlaylist).c_str(), {left, 48, right, 65}, DT_LEFT);
     if (!g_song.playing) drawText(dc, small_, grey, L"Paused", {left, times, right, times + 20}, DT_CENTER);
     if (g_song.length <= 0) return; // no times known
 
     int filled = static_cast<int>((right - left) * g_song.position / g_song.length);
     fill(dc, {left, bar, right, bar + 4}, RGB(70, 70, 70));
-    fill(dc, {left, bar, left + filled, bar + 4}, green);
+    fill(dc, {left, bar, left + filled, bar + 4}, accent);
 
     wchar_t time[32];
     formatTime(g_song.position, time);
@@ -1073,6 +1069,7 @@ struct MixerApp {
     std::wstring name;
     HICON icon = nullptr;
     float volume = 1;    // 0 to 1
+    bool muted = false;  // keeps its volume for later
     bool audible = false;
     ULONGLONG heardAt = 0; // when it last made sound while the menu was open
 };
@@ -1080,6 +1077,7 @@ struct MixerApp {
 struct VolumeChange {
     std::wstring key;
     float volume;
+    bool muted;
 };
 
 struct MixerSnapshot {
@@ -1170,7 +1168,7 @@ void readSession(IAudioSessionControl* session, const std::vector<VolumeChange>&
     for (const VolumeChange& change : changes) {
         if (change.key != app.key) continue;
         volume->SetMasterVolume(change.volume, nullptr);
-        if (change.volume > 0) volume->SetMute(FALSE, nullptr);
+        volume->SetMute(change.muted, nullptr);
     }
 
     BOOL muted = FALSE;
@@ -1178,16 +1176,19 @@ void readSession(IAudioSessionControl* session, const std::vector<VolumeChange>&
     volume->GetMasterVolume(&app.volume);
     volume->GetMute(&muted);
     meter->GetPeakValue(&peak);
-    if (muted) app.volume = 0;
-    // An app at 0% is silent, but must stay in the list: otherwise you could never
+    app.muted = muted != FALSE;
+    // An app that is muted or at 0% is silent, but must stay in the list: otherwise you could never
     // turn it up again.
     bool active = state == AudioSessionStateActive;
-    app.audible = active && (peak > 0.0005f || app.volume < 0.005f);
+    app.audible = active && (peak > 0.0005f || app.muted || app.volume < 0.005f);
 
     // One program can have several sessions. Show it once.
     for (MixerApp& other : apps) {
         if (other.key != app.key) continue;
-        if (app.audible && !other.audible) other.volume = app.volume;
+        if (app.audible && !other.audible) {
+            other.volume = app.volume;
+            other.muted = app.muted;
+        }
         other.audible = other.audible || app.audible;
         return;
     }
@@ -1287,11 +1288,11 @@ int mixerHeight() {
 void drawMixer(HDC dc) {
     static HFONT font = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                                     CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    const COLORREF normal = g_settings.textColor, green = RGB(30, 215, 96), yellow = RGB(240, 190, 40);
+    const COLORREF white = RGB(255, 255, 255), accent = g_settings.accentColor, yellow = RGB(240, 190, 40);
     fill(dc, {0, 0, MIXER_WIDTH, mixerHeight()}, RGB(24, 24, 24));
     SetBkMode(dc, TRANSPARENT);
     if (g_mixerRows.empty()) {
-        drawText(dc, font, normal, L"No app has made sound yet", {0, 0, MIXER_WIDTH, mixerHeight()},
+        drawText(dc, font, white, L"No app has made sound yet", {0, 0, MIXER_WIDTH, mixerHeight()},
                  DT_CENTER | DT_VCENTER);
         return;
     }
@@ -1304,16 +1305,16 @@ void drawMixer(HDC dc) {
 
         HICON icon = app.icon ? app.icon : LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
         DrawIconEx(dc, 16, middle - 12, icon, 24, 24, 0, nullptr, DI_NORMAL);
-        drawText(dc, font, normal, app.name.c_str(), {52, y, 210, y + MIXER_ROW}, DT_LEFT | DT_VCENTER);
+        drawText(dc, font, white, app.name.c_str(), {52, y, 210, y + MIXER_ROW}, DT_LEFT | DT_VCENTER);
 
         const int left = 222, right = 374;
         int filled = static_cast<int>((right - left) * app.volume + 0.5f);
         fill(dc, {left, middle - 3, right, middle + 3}, RGB(90, 90, 90));
-        fill(dc, {left, middle - 3, left + filled, middle + 3}, isSilent(app) ? yellow : green);
+        fill(dc, {left, middle - 3, left + filled, middle + 3}, app.muted ? RGB(120, 120, 120) : isSilent(app) ? yellow : accent);
 
         wchar_t percent[16];
         wsprintfW(percent, L"%d%%", static_cast<int>(app.volume * 100 + 0.5f));
-        drawText(dc, font, normal, percent, {376, y, MIXER_WIDTH - 14, y + MIXER_ROW}, DT_RIGHT | DT_VCENTER);
+        drawText(dc, font, app.muted ? RGB(160, 160, 160) : white, app.muted ? L"Muted" : percent, {376, y, MIXER_WIDTH - 14, y + MIXER_ROW}, DT_RIGHT | DT_VCENTER);
     }
 }
 
@@ -2900,7 +2901,7 @@ void leaveSearch() {
 void drawSearch(HDC dc) {
     static HFONT font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                                     CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    const COLORREF normal = g_settings.textColor, grey = dimText(160);
+    const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160);
     fill(dc, {0, 0, MIXER_WIDTH, searchHeight()}, RGB(24, 24, 24));
     fill(dc, {10, 7, MIXER_WIDTH - 10, 37}, RGB(45, 45, 45));
     SetBkMode(dc, TRANSPARENT);
@@ -2915,7 +2916,7 @@ void drawSearch(HDC dc) {
         const std::wstring& path = g_results[i].path;
         std::wstring name = fileName(path);
         if (i == g_resultRow) fill(dc, {6, y + 1, MIXER_WIDTH - 6, y + SEARCH_ROW - 1}, RGB(60, 60, 60));
-        drawText(dc, font, normal, name.empty() ? path.c_str() : name.c_str(), {16, y, 210, y + SEARCH_ROW}, DT_LEFT | DT_VCENTER);
+        drawText(dc, font, white, name.empty() ? path.c_str() : name.c_str(), {16, y, 210, y + SEARCH_ROW}, DT_LEFT | DT_VCENTER);
         drawText(dc, font, grey, path.c_str(), {220, y, MIXER_WIDTH - 14, y + SEARCH_ROW}, DT_LEFT | DT_VCENTER);
     }
 }
@@ -2941,7 +2942,7 @@ LRESULT CALLBACK searchBoxProc(HWND box, UINT message, WPARAM wParam, LPARAM lPa
             area.left += 3; // next to the cursor
             SetBkMode(dc, TRANSPARENT);
             HGDIOBJ oldFont = GetCurrentObject(dc, OBJ_FONT);
-            drawText(dc, searchFont(), dimText(140), L"Search everything on this PC", area, DT_LEFT);
+            drawText(dc, searchFont(), RGB(140, 140, 140), L"Search everything on this PC", area, DT_LEFT);
             SelectObject(dc, oldFont);
             ReleaseDC(box, dc);
         }
@@ -2973,7 +2974,7 @@ LRESULT CALLBACK searchProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     case WM_CTLCOLOREDIT: { // the colors of the text box
         static HBRUSH background = CreateSolidBrush(RGB(45, 45, 45));
-        SetTextColor(reinterpret_cast<HDC>(wParam), g_settings.textColor);
+        SetTextColor(reinterpret_cast<HDC>(wParam), RGB(255, 255, 255));
         SetBkColor(reinterpret_cast<HDC>(wParam), RGB(45, 45, 45));
         return reinterpret_cast<LRESULT>(background);
     }
@@ -3040,12 +3041,14 @@ constexpr int LIST_ROW = 28;
 constexpr int LIST_HEADING = 30;
 constexpr int MENU_MARGIN = 20;
 constexpr int ENTER_ID = 900;
+constexpr int MUTE_ID = 901; // space
 
 HWND g_lists = nullptr;
 HWND g_spotifyPanel = nullptr;
 std::vector<std::wstring> g_folderRows;
 std::vector<OpenWindow> g_windowRows;
 bool g_enterOn = false;
+bool g_spaceOn = false;
 int g_mousePanel = -1; // what the mouse is on, or -1
 int g_mouseRow = -1;
 QueueState g_queueState = QueueState::NotConnected;
@@ -3132,7 +3135,7 @@ HFONT menuFont(bool bold) {
 }
 
 void drawLists(HDC dc) {
-    const COLORREF normal = g_settings.textColor, grey = dimText(160), green = RGB(30, 215, 96);
+    const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160), accent = g_settings.accentColor;
     const int right = LISTS_WIDTH - 14;
     const UINT leftAlign = DT_LEFT | DT_VCENTER, rightAlign = DT_RIGHT | DT_VCENTER;
     fill(dc, {0, 0, LISTS_WIDTH, listsHeight()}, RGB(24, 24, 24));
@@ -3141,7 +3144,7 @@ void drawLists(HDC dc) {
     for (int panel : {PANEL_FOLDERS, PANEL_WINDOWS}) {
         int y = listTop(panel);
         bool folders = panel == PANEL_FOLDERS;
-        drawText(dc, menuFont(true), green, folders ? L"Recent folders" : L"Windows",
+        drawText(dc, menuFont(true), accent, folders ? L"Recent folders" : L"Windows",
                  {14, y - LIST_HEADING, right, y}, leftAlign);
         if (rowsIn(panel) == 0) {
             drawText(dc, menuFont(false), grey, folders ? L"Open a folder and it appears here" : L"No open windows",
@@ -3152,16 +3155,16 @@ void drawLists(HDC dc) {
             if (folders) {
                 const std::wstring& path = g_folderRows[i];
                 std::wstring name = fileName(path);
-                drawText(dc, menuFont(false), normal, name.empty() ? path.c_str() : name.c_str(),
+                drawText(dc, menuFont(false), white, name.empty() ? path.c_str() : name.c_str(),
                          {14, y, 190, y + LIST_ROW}, leftAlign);
                 drawText(dc, menuFont(false), grey, path.c_str(), {200, y, right, y + LIST_ROW}, leftAlign);
             } else {
                 const OpenWindow& row = g_windowRows[i];
                 if (row.icon) DrawIconEx(dc, 14, y + 6, row.icon, 16, 16, 0, nullptr, DI_NORMAL);
-                drawText(dc, menuFont(false), row.window ? normal : grey, row.title.c_str(),
+                drawText(dc, menuFont(false), row.window ? white : grey, row.title.c_str(),
                          {40, y, right - 30, y + LIST_ROW}, leftAlign);
                 BYTE key = keyOf(row.path);
-                if (key) drawText(dc, menuFont(true), green, std::wstring(1, key).c_str(),
+                if (key) drawText(dc, menuFont(true), accent, std::wstring(1, key).c_str(),
                                   {right - 26, y, right, y + LIST_ROW}, rightAlign);
             }
         }
@@ -3172,7 +3175,7 @@ void drawLists(HDC dc) {
 }
 
 void drawQueue(HDC dc) {
-    const COLORREF normal = g_settings.textColor, grey = dimText(160);
+    const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160);
     const int right = SPOTIFY_WIDTH - 16;
     const std::vector<QueuedSong> queue = visibleQueue();
     const wchar_t* message = nullptr;
@@ -3186,25 +3189,25 @@ void drawQueue(HDC dc) {
     }
     int y = 130;
     for (const QueuedSong& song : queue) {
-        drawText(dc, menuFont(false), normal, song.title.c_str(), {16, y, 206, y + 24}, DT_LEFT | DT_VCENTER);
+        drawText(dc, menuFont(false), white, song.title.c_str(), {16, y, 206, y + 24}, DT_LEFT | DT_VCENTER);
         drawText(dc, menuFont(false), grey, song.artist.c_str(), {216, y, right, y + 24}, DT_LEFT | DT_VCENTER);
         y += 24;
     }
 }
 
 void drawSpotifyPanel(HDC dc) {
-    const COLORREF normal = g_settings.textColor, grey = dimText(160), green = RGB(30, 215, 96);
+    const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160), accent = g_settings.accentColor;
     const int right = SPOTIFY_WIDTH - 16;
     fill(dc, {0, 0, SPOTIFY_WIDTH, spotifyHeight()}, RGB(24, 24, 24));
     SetBkMode(dc, TRANSPARENT);
     if (g_song.title[0]) drawSong(dc);
     else drawText(dc, menuFont(false), grey, L"Nothing is playing", {16, 10, right, 90}, DT_LEFT | DT_VCENTER);
     if (spotifyHeight() == OVERLAY_HEIGHT) return;
-    drawText(dc, menuFont(true), green, L"Next", {16, 104, right, 128}, DT_LEFT | DT_VCENTER);
+    drawText(dc, menuFont(true), accent, L"Next", {16, 104, right, 128}, DT_LEFT | DT_VCENTER);
     drawQueue(dc);
     if (g_playlists.empty() && g_playlistStatus == 0) return;
 
-    drawText(dc, menuFont(true), green, L"Playlists", {16, PLAYLISTS_TOP - 26, right, PLAYLISTS_TOP}, DT_LEFT | DT_VCENTER);
+    drawText(dc, menuFont(true), accent, L"Playlists", {16, PLAYLISTS_TOP - 26, right, PLAYLISTS_TOP}, DT_LEFT | DT_VCENTER);
     int y = PLAYLISTS_TOP;
     if (g_playlists.empty()) {
         wchar_t why[100] = L"You don't have any playlists yet";
@@ -3229,7 +3232,7 @@ void drawSpotifyPanel(HDC dc) {
         if (g_panel == PANEL_PLAYLISTS && g_row == i) {
             fill(dc, {6, y + 1, SPOTIFY_WIDTH - 6, y + LIST_ROW - 1}, RGB(60, 60, 60));
         }
-        drawText(dc, menuFont(false), normal, g_playlists[i].name.c_str(), {16, y, right, y + LIST_ROW}, DT_LEFT | DT_VCENTER);
+        drawText(dc, menuFont(false), white, g_playlists[i].name.c_str(), {16, y, right, y + LIST_ROW}, DT_LEFT | DT_VCENTER);
     }
 }
 
@@ -3338,12 +3341,17 @@ void redrawMenu() {
 }
 
 // Enter opens what you selected with Ctrl. It's only ours at that moment.
-void updateEnter() {
-    bool wanted = g_mixerOpen && g_ctrlSelected && g_panel >= PANEL_FOLDERS;
-    if (wanted == g_enterOn) return;
-    g_enterOn = wanted;
-    if (wanted) RegisterHotKey(g_window, ENTER_ID, MOD_NOREPEAT, VK_RETURN);
-    else UnregisterHotKey(g_window, ENTER_ID);
+void updateKey(bool wanted, bool& on, int id, UINT key) {
+    if (wanted == on) return;
+    on = wanted;
+    if (wanted) RegisterHotKey(g_window, id, MOD_NOREPEAT, key);
+    else UnregisterHotKey(g_window, id);
+}
+
+void updateKeys() {
+    updateKey(g_mixerOpen && g_ctrlSelected && g_panel >= PANEL_FOLDERS, g_enterOn, ENTER_ID, VK_RETURN);
+    // Not while you type in the search bar, because then you need spaces.
+    updateKey(g_mixerOpen && g_panel == PANEL_VOLUME && !g_searchFocused, g_spaceOn, MUTE_ID, VK_SPACE);
 }
 
 void selectRow(int panel, int row) {
@@ -3356,7 +3364,7 @@ void selectRow(int panel, int row) {
         if (panel == PANEL_PLAYLISTS && row >= g_playlistScroll + VISIBLE_PLAYLISTS) scrollPlaylists(row - VISIBLE_PLAYLISTS + 1);
         redrawMenu();
     }
-    updateEnter();
+    updateKeys();
 }
 
 void openMenu() {
@@ -3403,7 +3411,7 @@ void closeMenu() {
     if (!g_mixerOpen) return;
     KillTimer(g_window, MIXER_TIMER);
     g_mixerOpen = false;
-    updateEnter();
+    updateKeys();
     leaveSearch();
     g_spotifyShown = false;
     if (g_wantSong) ResetEvent(g_wantSong);
@@ -3512,20 +3520,34 @@ void menuTick() { // every 15 ms while the menu is open
     updateHover();
     checkCtrl();
     if (g_searchFocused) g_mixerUsedAt = GetTickCount64(); // take your time to type
+    updateKeys(); // you may have clicked in the search bar
     if (GetTickCount64() - g_mixerUsedAt >= MIXER_IDLE) closeMenu();
+}
+
+// Gives the thread the new volume of this app.
+void applyVolume(const MixerApp& app) {
+    AcquireSRWLockExclusive(&g_mixerLock);
+    g_volumeChanges.push_back({app.key, app.volume, app.muted});
+    g_changesMade++;
+    ReleaseSRWLockExclusive(&g_mixerLock);
+    SetEvent(g_mixerWork);
+    InvalidateRect(g_mixer, nullptr, FALSE);
 }
 
 void changeVolume(MixerApp& app, int steps) {
     app.volume += steps * MIXER_STEP;
     if (app.volume < 0.001f) app.volume = 0; // also catches rounding errors
     if (app.volume > 1) app.volume = 1;
+    if (steps > 0) app.muted = false; // louder means you want to hear it
+    applyVolume(app);
+}
 
-    AcquireSRWLockExclusive(&g_mixerLock);
-    g_volumeChanges.push_back({app.key, app.volume});
-    g_changesMade++;
-    ReleaseSRWLockExclusive(&g_mixerLock);
-    SetEvent(g_mixerWork);
-    InvalidateRect(g_mixer, nullptr, FALSE);
+// Space: mutes the selected app, or lets you hear it again at the same volume.
+void toggleMute() {
+    if (!g_mixerOpen || g_panel != PANEL_VOLUME || g_row < 0 || g_row >= static_cast<int>(g_mixerRows.size())) return;
+    g_mixerUsedAt = GetTickCount64();
+    g_mixerRows[g_row].muted = !g_mixerRows[g_row].muted;
+    applyVolume(g_mixerRows[g_row]);
 }
 
 bool menuWheel(int delta) {
@@ -3652,8 +3674,11 @@ void mixerArrived(const MixerSnapshot& snapshot) {
             if (existing.key == app.key) row = &existing;
         }
         if (row) {
-            // Skip a volume from before your last scroll: the bar would jump back.
-            if (snapshot.changesDone == g_changesMade) row->volume = app.volume;
+            // Skip a volume from before your last change: the bar would jump back.
+            if (snapshot.changesDone == g_changesMade) {
+                row->volume = app.volume;
+                row->muted = app.muted;
+            }
             if (app.audible) row->heardAt = now;
         } else if (app.audible || (g_mixerRows.size() < MIXER_MAX_ROWS && isOpenProgram(app))) {
             // The silent ones are programs that used sound before and are still open.
@@ -4154,7 +4179,7 @@ void showSettings() {
     setCheck(g_overlayCheck, g_settings.overlay);
     setCheck(g_overlayMoreCheck, g_settings.overlayMore);
     setCheck(g_mixerCheck, g_settings.mixer);
-    g_chosenColor = g_settings.textColor;
+    g_chosenColor = g_settings.accentColor;
     InvalidateRect(g_colorExample, nullptr, TRUE);
     setCheck(g_screenshotsCheck, g_settings.screenshots);
     setCheck(g_notifyCheck, g_settings.notify);
@@ -4317,7 +4342,7 @@ void saveSettings() {
     changed.overlay     = isChecked(g_overlayCheck);
     changed.overlayMore = isChecked(g_overlayMoreCheck);
     changed.mixer       = isChecked(g_mixerCheck);
-    changed.textColor   = g_chosenColor;
+    changed.accentColor = g_chosenColor;
     changed.screenshots = isChecked(g_screenshotsCheck);
     changed.notify      = isChecked(g_notifyCheck);
     wchar_t folder[MAX_PATH] = L"";
@@ -4408,8 +4433,8 @@ void createControls(HWND window) {
                        BS_AUTOCHECKBOX | WS_TABSTOP, 352, 28, 290, 20, 0);
     addKeyBox(MIXER_ACTION, L"Open / close", 54, 352);
     addKeyBox(HOLD_ACTION, g_actions[HOLD_ACTION].label, 86, 352);
-    add(L"BUTTON", L"Text color...", WS_TABSTOP, 352, 117, 90, 26, ID_COLOR);
-    g_colorExample = add(L"STATIC", L"Your text", SS_CENTER | SS_CENTERIMAGE, 446, 118, 200, 24, 0);
+    add(L"BUTTON", L"Accent color...", WS_TABSTOP, 352, 117, 90, 26, ID_COLOR);
+    g_colorExample = add(L"STATIC", L"Bars and headings", SS_CENTER | SS_CENTERIMAGE, 446, 118, 200, 24, 0);
 
     add(L"BUTTON", L"Swap everything on your two screens", BS_GROUPBOX, 340, 162, 320, 52, 0);
     addKeyBox(SWAP_ACTION, L"Swap", 181, 352);
@@ -4445,6 +4470,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         int index = static_cast<int>(wParam);
         if (index == ENTER_ID) {
             openRow(g_panel, g_row);
+            return 0;
+        }
+        if (index == MUTE_ID) {
+            toggleMute();
             return 0;
         }
         if (index == HOLD_ACTION) { // a keyboard key; a mouse button goes through the hook
