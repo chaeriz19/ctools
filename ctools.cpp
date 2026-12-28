@@ -61,7 +61,7 @@ const wchar_t* const APP_NAME     = L"CTools";
 const wchar_t* const SETTINGS_FOLDER = L"C:\\ctools";
 const wchar_t* const SETTINGS_FILE   = L"C:\\ctools\\settings.ini";
 const wchar_t* const INSTALLED_EXE   = L"C:\\ctools\\ctools.exe";
-const wchar_t* const VERSION         = L"1.4"; // the same as the release on GitHub
+const wchar_t* const VERSION         = L"1.5"; // the same as the release on GitHub
 // Updates only come from the releases of this page.
 const wchar_t* const GITHUB_PAGE     = L"https://github.com/chaeriz19/ctools";
 const wchar_t* const GITHUB_LATEST   = L"/repos/chaeriz19/ctools/releases/latest";
@@ -112,6 +112,7 @@ constexpr int PANEL_WINDOWS = 3;
 constexpr int PANEL_PLAYLISTS = 4;
 constexpr int PANEL_COUNT   = 5;
 
+constexpr int ICON_ID       = 1;   // the number in ctools.rc
 constexpr int ID_TAB        = 160; // one for each page of the settings
 constexpr int ID_TOGGLE     = 170; // every on/off switch
 constexpr int ID_CLEAR      = 180; // + the index of the action
@@ -4051,6 +4052,14 @@ void showLastScreenshot() {
 
 // ---------- tray icon ----------
 
+// Our own icon, from ctools.rc. "size" is SM_CXICON or SM_CXSMICON.
+HICON ownIcon(int size) {
+    const int pixels = GetSystemMetrics(size);
+    HICON icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(ICON_ID), IMAGE_ICON,
+                                               pixels, pixels, LR_DEFAULTCOLOR));
+    return icon ? icon : LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+}
+
 void addTrayIcon() {
     NOTIFYICONDATAW icon = {};
     icon.cbSize = sizeof(icon);
@@ -4058,7 +4067,8 @@ void addTrayIcon() {
     icon.uID = 1;
     icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     icon.uCallbackMessage = WM_TRAY;
-    icon.hIcon = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+    static HICON own = ownIcon(SM_CXSMICON);
+    icon.hIcon = own;
     lstrcpynW(icon.szTip, L"CTools - click for settings", ARRAYSIZE(icon.szTip));
     Shell_NotifyIconW(NIM_ADD, &icon);
 }
@@ -5227,6 +5237,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR commandLine, int) {
     WNDCLASSW windowClass = {};
     windowClass.lpfnWndProc = windowProc;
     windowClass.hInstance = instance;
+    windowClass.hIcon = ownIcon(SM_CXICON);
     windowClass.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
     windowClass.hbrBackground = CreateSolidBrush(DARK);
     windowClass.lpszClassName = L"CToolsWindow";

@@ -5,3 +5,7 @@ settings.ini
 *.exe
 *.new
 *.old
+*.o
+
+# Only for making releases.
+release.bat
