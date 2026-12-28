@@ -61,7 +61,11 @@ const wchar_t* const APP_NAME     = L"CTools";
 const wchar_t* const SETTINGS_FOLDER = L"C:\\ctools";
 const wchar_t* const SETTINGS_FILE   = L"C:\\ctools\\settings.ini";
 const wchar_t* const INSTALLED_EXE   = L"C:\\ctools\\ctools.exe";
-const wchar_t* const VERSION         = L"1.0"; // shown in the Windows list of apps
+const wchar_t* const VERSION         = L"1.4"; // the same as the release on GitHub
+// Updates only come from the releases of this page.
+const wchar_t* const GITHUB_PAGE     = L"https://github.com/chaeriz19/ctools";
+const wchar_t* const GITHUB_LATEST   = L"/repos/chaeriz19/ctools/releases/latest";
+const wchar_t* const GITHUB_DOWNLOAD = L"/chaeriz19/ctools/releases/download/";
 const wchar_t* const APPS_KEY  = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CTools";
 const wchar_t* const STARTUP_KEY  = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -86,6 +90,7 @@ constexpr UINT WM_QUEUE = WM_APP + 10;     // the queue thread has the next song
 constexpr UINT WM_PLAYLISTS = WM_APP + 12; // it also has the playlists you played last
 constexpr UINT WM_COVER = WM_APP + 14;    // it also has an album cover
 constexpr UINT WM_LOGIN = WM_APP + 11;     // logging in to Spotify is done
+constexpr UINT WM_UPDATE = WM_APP + 15;   // the update thread is done checking
 constexpr UINT WM_NEW_CONFIG = WM_APP + 5; // tells that thread about new settings
 
 constexpr int ID_SAVE     = IDOK;     // Enter presses this button
@@ -96,6 +101,7 @@ constexpr int ID_CONNECT    = 151;
 constexpr int ID_COLOR      = 152;
 constexpr int LETTER_ID     = 1000; // keybinds 1000 + a letter: see startLetters
 
+constexpr UINT_PTR UPDATE_TIMER = 8;  // waits for a quiet moment to start the new version
 constexpr UINT_PTR HOLD_TIMER = 7;    // waits until you let go of the key for the letters
 
 // The parts of the menu that Ctrl goes through, in this order.
@@ -105,6 +111,16 @@ constexpr int PANEL_FOLDERS = 2;
 constexpr int PANEL_WINDOWS = 3;
 constexpr int PANEL_PLAYLISTS = 4;
 constexpr int PANEL_COUNT   = 5;
+
+constexpr int ID_TAB        = 160; // one for each page of the settings
+constexpr int ID_TOGGLE     = 170; // every on/off switch
+constexpr int ID_CLEAR      = 180; // + the index of the action
+constexpr int ID_UPDATE     = 190;
+constexpr int ID_EVERYTHING = 191;
+constexpr int ID_RECHECK    = 192;
+constexpr int ID_OPEN_SETTINGS = 193;
+constexpr int ID_GITHUB     = 194;
+constexpr int ID_OPEN_FOLDER = 195;
 
 constexpr int MENU_SETTINGS = 201;
 constexpr int MENU_FOLDER   = 202;
@@ -116,6 +132,7 @@ constexpr COLORREF ACCENT_COLOR = RGB(30, 215, 96); // green, until you choose a
 
 struct Settings {
     bool startup = true;       // start with Windows
+    bool updates = true;       // install new versions automatically
     bool spotify = true;       // the Spotify keybinds
     bool overlay = true;       // show the song after using one
     bool overlayMore = true;   // and also the next songs and the playlists
@@ -220,6 +237,7 @@ bool settingsFileExists() {
 
 void loadSettings() {
     g_settings.startup     = readNumber(L"General", L"Startup", 1) != 0;
+    g_settings.updates     = readNumber(L"Updates", L"Automatic", 1) != 0;
     g_settings.spotify     = readNumber(L"Spotify", L"Enabled", 1) != 0;
     g_settings.overlay     = readNumber(L"Spotify", L"Overlay", 1) != 0;
     g_settings.overlayMore = readNumber(L"Spotify", L"OverlayMore", 1) != 0;
@@ -254,6 +272,7 @@ bool writeSettings() {
 
     auto yesNo = [](bool value) { return std::wstring(value ? L"1" : L"0"); };
     bool ok = writeText(L"General", L"Startup", yesNo(g_settings.startup));
+    ok = writeText(L"Updates", L"Automatic", yesNo(g_settings.updates)) && ok;
     ok = writeText(L"Spotify", L"Enabled", yesNo(g_settings.spotify)) && ok;
     ok = writeText(L"Spotify", L"Overlay", yesNo(g_settings.overlay)) && ok;
     ok = writeText(L"Spotify", L"OverlayMore", yesNo(g_settings.overlayMore)) && ok;
@@ -2207,7 +2226,7 @@ int askWebsite(const wchar_t* verb, const wchar_t* host, const wchar_t* path, co
                                 &status, &size, nullptr)) {
             char part[8192];
             DWORD read = 0;
-            while (WinHttpReadData(request, part, sizeof(part), &read) && read > 0 && answer.size() < 4000000) {
+            while (WinHttpReadData(request, part, sizeof(part), &read) && read > 0 && answer.size() < 20000000) {
                 answer.append(part, read);
             }
         }
@@ -2735,7 +2754,8 @@ struct SearchResult {
 HWND g_search = nullptr;
 HWND g_searchBox = nullptr;
 WNDPROC g_searchBoxProc = nullptr;
-bool g_searchOn = false;      // Everything is installed
+bool g_searchOn = false;      // Everything is running
+bool g_everythingStarting = false; // we started it, so the search bar may still come
 bool g_searchFocused = false; // you are typing in the search bar
 bool g_ctrlCombo = false;     // you used Ctrl for something like Ctrl+V
 HWND g_focusBefore = nullptr; // the window you were in before the menu
@@ -2769,13 +2789,15 @@ std::wstring everythingPath() {
     return L"";
 }
 
-// Checked every time the menu opens, so installing Everything is enough.
+// Checked every time the menu opens. The search bar only shows if Everything is
+// really running, because without it a search finds nothing.
 void checkEverything() {
     g_searchOn = everythingWindow() != nullptr;
+    g_everythingStarting = false;
     if (g_searchOn) return;
     std::wstring path = everythingPath();
     if (path.empty()) return;
-    g_searchOn = true; // installed but not running: start it without its window
+    g_everythingStarting = true; // installed but not running: start it without its window
     ShellExecuteW(nullptr, L"open", path.c_str(), L"-startup", nullptr, SW_SHOWNORMAL);
 }
 
@@ -3517,6 +3539,11 @@ void overlayTick() {
 void menuTick() { // every 15 ms while the menu is open
     // Give the list a moment before saying that nothing makes sound.
     if (!g_mixerShown && GetTickCount64() - g_mixerOpenedAt >= 300) showMixer();
+    if (g_everythingStarting && everythingWindow()) {
+        g_everythingStarting = false;
+        g_searchOn = true;
+        if (g_mixerShown) showSearch();
+    }
     updateHover();
     checkCtrl();
     if (g_searchFocused) g_mixerUsedAt = GetTickCount64(); // take your time to type
@@ -4044,18 +4071,21 @@ void removeTrayIcon() {
     Shell_NotifyIconW(NIM_DELETE, &icon);
 }
 
-void notifySaved(const std::wstring& path) {
-    g_lastScreenshot = path;
-    if (!g_settings.notify) return;
+void notify(const wchar_t* title, const std::wstring& text) {
     NOTIFYICONDATAW icon = {};
     icon.cbSize = sizeof(icon);
     icon.hWnd = g_window;
     icon.uID = 1;
     icon.uFlags = NIF_INFO;
     icon.dwInfoFlags = NIIF_INFO;
-    lstrcpynW(icon.szInfoTitle, L"Screenshot saved", ARRAYSIZE(icon.szInfoTitle));
-    lstrcpynW(icon.szInfo, path.c_str(), ARRAYSIZE(icon.szInfo));
+    lstrcpynW(icon.szInfoTitle, title, ARRAYSIZE(icon.szInfoTitle));
+    lstrcpynW(icon.szInfo, text.c_str(), ARRAYSIZE(icon.szInfo));
     Shell_NotifyIconW(NIM_MODIFY, &icon);
+}
+
+void notifySaved(const std::wstring& path) {
+    g_lastScreenshot = path;
+    if (g_settings.notify) notify(L"Screenshot saved", path);
 }
 
 void showTrayMenu() {
@@ -4095,7 +4125,7 @@ void showKeybind(HWND box, WORD keybind) {
         }
         lstrcatW(text, name);
     }
-    SetWindowTextW(box, text);
+    SetWindowTextW(box, key != 0 ? text : L"Not set");
 }
 
 void chooseKeybind(HWND box, WORD keybind) {
@@ -4153,28 +4183,372 @@ LRESULT CALLBACK keyBoxProc(HWND box, UINT message, WPARAM wParam, LPARAM lParam
     return CallWindowProcW(g_editProc, box, message, wParam, lParam);
 }
 
+// ---------- updates ----------
+
+// CTools looks at the newest release on its own GitHub page. If that is newer, it
+// downloads ctools.exe, checks it, and starts it once you're not using CTools.
+
+enum class UpdateResult { Newest, Failed, Ready };
+
+HANDLE g_updateWork = nullptr;          // you clicked "Check for updates"
+std::wstring g_readyVersion;            // installed, but not started yet
+HWND g_updateButton, g_updateText;      // in the settings window
+
+std::wstring oldExe() { return std::wstring(INSTALLED_EXE) + L".old"; }
+
+// "1.4" or "v1.4" becomes {1, 4}. Anything else gives an empty list.
+std::vector<int> readVersion(const std::string& text) {
+    std::vector<int> parts;
+    size_t at = !text.empty() && text[0] == 'v' ? 1 : 0;
+    while (true) {
+        size_t start = at;
+        int number = 0;
+        while (at < text.size() && text[at] >= '0' && text[at] <= '9' && at - start < 5) number = number * 10 + (text[at++] - '0');
+        if (at == start || parts.size() == 4) return {};
+        parts.push_back(number);
+        if (at == text.size()) return parts;
+        if (text[at++] != '.') return {};
+    }
+}
+
+bool isNewer(const std::string& version, const std::string& than) {
+    std::vector<int> a = readVersion(version), b = readVersion(than);
+    if (a.empty()) return false;
+    a.resize(4);
+    b.resize(4);
+    return a > b;
+}
+
+std::string hashText(const std::string& data) {
+    BYTE hash[32] = {};
+    if (!sha256(data, hash)) return "";
+    std::string text;
+    for (BYTE part : hash) {
+        text += "0123456789abcdef"[part >> 4];
+        text += "0123456789abcdef"[part & 15];
+    }
+    return text;
+}
+
+// Windows doesn't let you overwrite a program that runs, but you may rename it.
+bool replaceExe(const std::string& data) {
+    const std::wstring fresh = std::wstring(INSTALLED_EXE) + L".new";
+    HANDLE file = CreateFileW(fresh.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+              written == data.size() && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (ok && MoveFileExW(INSTALLED_EXE, oldExe().c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (MoveFileExW(fresh.c_str(), INSTALLED_EXE, MOVEFILE_REPLACE_EXISTING)) return true;
+        MoveFileExW(oldExe().c_str(), INSTALLED_EXE, MOVEFILE_REPLACE_EXISTING); // put it back
+    }
+    DeleteFileW(fresh.c_str());
+    return false;
+}
+
+UpdateResult checkForUpdate(std::wstring& version) {
+    std::string answer;
+    Json release;
+    if (askWebsite(L"GET", L"api.github.com", GITHUB_LATEST, L"Accept: application/vnd.github+json\r\n", "", answer) != 200 ||
+        !JsonReader(answer).read(release)) return UpdateResult::Failed;
+
+    const std::string tag = release["tag_name"].text;
+    if (!isNewer(tag, narrow(VERSION))) return UpdateResult::Newest;
+    // If a release has the wrong version number inside, don't install it over and over.
+    wchar_t last[40] = L"";
+    GetPrivateProfileStringW(L"Updates", L"Installed", L"", last, ARRAYSIZE(last), SETTINGS_FILE);
+    if (widen(tag) == last) return UpdateResult::Newest;
+
+    std::string expected; // GitHub's own fingerprint of the file
+    for (const Json& file : release["assets"].items) {
+        if (file["name"].text == "ctools.exe") expected = file["digest"].text;
+    }
+    if (expected.size() != 71 || expected.compare(0, 7, "sha256:") != 0) return UpdateResult::Failed;
+
+    // The address is made here, so it can't point to another website.
+    std::string exe;
+    const std::wstring path = GITHUB_DOWNLOAD + widen(tag) + L"/ctools.exe";
+    if (askWebsite(L"GET", L"github.com", path.c_str(), L"", "", exe) != 200) return UpdateResult::Failed;
+    if (exe.size() < 100000 || exe.compare(0, 2, "MZ") != 0 || "sha256:" + hashText(exe) != expected) return UpdateResult::Failed;
+    if (!replaceExe(exe)) return UpdateResult::Failed;
+    writeText(L"Updates", L"Installed", widen(tag));
+    version = widen(tag);
+    return UpdateResult::Ready;
+}
+
+DWORD WINAPI updateThread(void*) {
+    DWORD wait = 30 * 1000; // right after starting, Windows is busy enough
+    while (true) {
+        bool asked = WaitForSingleObject(g_updateWork, wait) == WAIT_OBJECT_0;
+        wait = 6 * 60 * 60 * 1000;
+        if (!asked && readNumber(L"Updates", L"Automatic", 1) == 0) continue;
+        auto* version = new std::wstring;
+        UpdateResult result = checkForUpdate(*version);
+        if (!PostMessageW(g_window, WM_UPDATE, static_cast<WPARAM>(result), reinterpret_cast<LPARAM>(version))) delete version;
+        if (result == UpdateResult::Ready) return 0; // the new version goes on from here
+    }
+}
+
+void startUpdates() {
+    g_updateWork = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE thread = g_updateWork ? CreateThread(nullptr, 0, updateThread, nullptr, 0, nullptr) : nullptr;
+    if (thread) CloseHandle(thread);
+}
+
+// You aren't doing anything with CTools now, so you won't notice that it restarts.
+bool isQuiet() {
+    return !IsWindowVisible(g_window) && !g_mixerOpen && !g_overlayActive && !g_swapping && !g_loggingIn && !g_opening;
+}
+
+void startNewVersion() {
+    if (g_readyVersion.empty()) return;
+    KillTimer(g_window, UPDATE_TIMER);
+    HINSTANCE result = ShellExecuteW(nullptr, L"open", INSTALLED_EXE, L"--updated", SETTINGS_FOLDER, SW_SHOWNORMAL);
+    // If that fails, the new version starts together with Windows next time.
+    if (reinterpret_cast<INT_PTR>(result) > 32) DestroyWindow(g_window);
+}
+
+void updateArrived(UpdateResult result, const std::wstring& version) {
+    EnableWindow(g_updateButton, TRUE);
+    if (result == UpdateResult::Ready) {
+        g_readyVersion = version;
+        SetWindowTextW(g_updateButton, L"Restart CTools");
+        SetWindowTextW(g_updateText, (L"Version " + version + L" is ready. It starts when you close this window.").c_str());
+        SetTimer(g_window, UPDATE_TIMER, 2000, nullptr);
+        return;
+    }
+    SetWindowTextW(g_updateText, result == UpdateResult::Newest ? L"You have the newest version."
+                                                                : L"Couldn't get the update. Try again later.");
+}
+
+void updateClicked() {
+    if (!g_readyVersion.empty()) {
+        startNewVersion();
+        return;
+    }
+    if (!g_updateWork) return;
+    EnableWindow(g_updateButton, FALSE);
+    SetWindowTextW(g_updateText, L"Checking...");
+    SetEvent(g_updateWork);
+}
+
 // ---------- settings window ----------
 
-HWND g_startupCheck, g_spotifyCheck, g_overlayCheck, g_overlayMoreCheck, g_mixerCheck, g_screenshotsCheck, g_notifyCheck;
+// Windows draws old-fashioned buttons for a program like this, so we draw our own.
+
+constexpr int SETTINGS_WIDTH = 680;
+constexpr int SETTINGS_HEIGHT = 500;
+constexpr int HEADER = 64;
+constexpr int SIDEBAR = 160;
+constexpr COLORREF DARK = RGB(24, 24, 24);       // the background
+constexpr COLORREF SIDEBAR_COLOR = RGB(32, 32, 32);
+constexpr COLORREF FIELD_COLOR = RGB(45, 45, 45); // text boxes
+constexpr COLORREF BUTTON_COLOR = RGB(58, 58, 58);
+
+constexpr int PAGE_ALWAYS = -1; // on every page
+constexpr int PAGE_SPOTIFY = 0;
+constexpr int PAGE_MENU = 1;
+constexpr int PAGE_SCREENSHOTS = 2;
+constexpr int PAGE_GENERAL = 3;
+constexpr int PAGE_COUNT = 4;
+
+enum class Look { Label, Hint, Field, Toggle, Button, MainButton, Tab };
+
+struct Control {
+    HWND window;
+    int page;
+    Look look;
+    RECT area;
+    bool on;  // for a toggle
+};
+std::vector<Control> g_controls;
+int g_page = PAGE_SPOTIFY;
+
+HWND g_startupCheck, g_updatesCheck, g_spotifyCheck, g_overlayCheck, g_overlayMoreCheck, g_mixerCheck, g_screenshotsCheck, g_notifyCheck;
 HWND g_folderBox;
 HWND g_colorExample;
 COLORREF g_chosenColor = 0; // what the settings window shows, not saved yet
 HWND g_clientBox;
+HWND g_spotifyText, g_everythingText, g_everythingButton, g_recheckButton;
 
-void setCheck(HWND box, bool on) {
-    SendMessageW(box, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+Control* findControl(HWND window) {
+    for (Control& control : g_controls) {
+        if (control.window == window) return &control;
+    }
+    return nullptr;
 }
 
-bool isChecked(HWND box) {
-    return SendMessageW(box, BM_GETCHECK, 0, 0) == BST_CHECKED;
+int pageOf(HWND window) {
+    const Control* control = findControl(window);
+    return control ? control->page : PAGE_SPOTIFY;
+}
+
+void setCheck(HWND toggle, bool on) {
+    Control* control = findControl(toggle);
+    if (!control) return;
+    control->on = on;
+    InvalidateRect(toggle, nullptr, FALSE);
+}
+
+bool isChecked(HWND toggle) {
+    const Control* control = findControl(toggle);
+    return control && control->on;
+}
+
+void showPage(int page) {
+    g_page = page;
+    for (const Control& control : g_controls) {
+        if (control.page != PAGE_ALWAYS) ShowWindow(control.window, control.page == page ? SW_SHOWNA : SW_HIDE);
+        if (control.look == Look::Tab) InvalidateRect(control.window, nullptr, FALSE);
+    }
+    InvalidateRect(g_window, nullptr, FALSE);
+}
+
+// Switches off what does nothing with your other choices.
+void enableChoices() {
+    EnableWindow(g_overlayMoreCheck, isChecked(g_overlayCheck));
+    InvalidateRect(g_overlayMoreCheck, nullptr, FALSE);
+}
+
+HFONT settingsFont(int size, bool bold) {
+    static std::map<std::pair<int, bool>, HFONT> fonts;
+    HFONT& font = fonts[{size, bold}];
+    if (!font) font = CreateFontW(-size, 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                  CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    return font;
+}
+
+void fillRound(HDC dc, const RECT& area, int radius, COLORREF color) {
+    const int size = radius * 2, x = area.left, y = area.top;
+    const int right = area.right - size - 1, bottom = area.bottom - size - 1;
+    Gdiplus::GraphicsPath path;
+    path.AddArc(x, y, size, size, 180, 90);
+    path.AddArc(right, y, size, size, 270, 90);
+    path.AddArc(right, bottom, size, size, 0, 90);
+    path.AddArc(x, bottom, size, size, 90, 90);
+    path.CloseFigure();
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::SolidBrush brush(Gdiplus::Color(GetRValue(color), GetGValue(color), GetBValue(color)));
+    graphics.FillPath(&brush, &path);
+}
+
+// Black or white, whichever is easier to read on this color.
+COLORREF textOn(COLORREF color) {
+    int brightness = (GetRValue(color) * 299 + GetGValue(color) * 587 + GetBValue(color) * 114) / 1000;
+    return brightness > 140 ? RGB(0, 0, 0) : RGB(255, 255, 255);
+}
+
+// What is behind the buttons: the top with the name, the pages and the text boxes.
+void drawSettings(HDC dc) {
+    SetBkMode(dc, TRANSPARENT);
+    fill(dc, {0, 0, SETTINGS_WIDTH, SETTINGS_HEIGHT}, DARK);
+    fill(dc, {0, HEADER, SIDEBAR, SETTINGS_HEIGHT}, SIDEBAR_COLOR);
+    fill(dc, {0, HEADER, SETTINGS_WIDTH, HEADER + 1}, FIELD_COLOR);
+    drawText(dc, settingsFont(24, true), RGB(255, 255, 255), APP_NAME, {20, 14, 110, 50}, DT_LEFT | DT_VCENTER);
+    drawText(dc, settingsFont(15, false), RGB(160, 160, 160), (std::wstring(L"Version ") + VERSION).c_str(),
+             {112, 17, 206, 51}, DT_LEFT | DT_VCENTER);
+    for (const Control& control : g_controls) {
+        if (control.look != Look::Field || control.page != g_page) continue;
+        fillRound(dc, control.area, 6, FIELD_COLOR);
+    }
+}
+
+void drawControl(const DRAWITEMSTRUCT& item) {
+    const Control* control = findControl(item.hwndItem);
+    if (!control) return;
+    const RECT area = item.rcItem;
+    const bool disabled = (item.itemState & ODS_DISABLED) != 0;
+    const bool pressed = (item.itemState & ODS_SELECTED) != 0;
+    const bool focus = (item.itemState & ODS_FOCUS) != 0;
+    const COLORREF accent = g_chosenColor;
+    wchar_t text[100] = L"";
+    GetWindowTextW(item.hwndItem, text, ARRAYSIZE(text));
+    SetBkMode(item.hDC, TRANSPARENT);
+    fill(item.hDC, area, control->look == Look::Tab ? SIDEBAR_COLOR : DARK);
+
+    if (control->look == Look::Toggle) {
+        drawText(item.hDC, settingsFont(15, false), disabled ? RGB(110, 110, 110) : RGB(255, 255, 255), text,
+                 {area.left, area.top, area.right - 56, area.bottom}, DT_LEFT | DT_VCENTER);
+        const int top = (area.top + area.bottom) / 2 - 11;
+        RECT pill = {area.right - 44, top, area.right - 2, top + 22};
+        if (focus) { // a thin ring, for if you use Tab
+            fillRound(item.hDC, {pill.left - 2, pill.top - 2, pill.right + 2, pill.bottom + 2}, 13, RGB(200, 200, 200));
+            fillRound(item.hDC, {pill.left - 1, pill.top - 1, pill.right + 1, pill.bottom + 1}, 12, DARK);
+        }
+        fillRound(item.hDC, pill, 11, disabled ? RGB(45, 45, 45) : control->on ? accent : RGB(85, 85, 85));
+        const int knob = control->on ? pill.right - 19 : pill.left + 3;
+        fillRound(item.hDC, {knob, top + 3, knob + 16, top + 19}, 8, disabled ? RGB(90, 90, 90) : RGB(255, 255, 255));
+        return;
+    }
+    if (control->look == Look::Tab) {
+        const bool chosen = GetDlgCtrlID(item.hwndItem) == ID_TAB + g_page;
+        if (chosen || focus) fillRound(item.hDC, area, 6, chosen ? BUTTON_COLOR : FIELD_COLOR);
+        if (chosen) fillRound(item.hDC, {area.left + 4, area.top + 8, area.left + 8, area.bottom - 8}, 2, accent);
+        drawText(item.hDC, settingsFont(15, chosen), chosen ? RGB(255, 255, 255) : RGB(180, 180, 180), text,
+                 {area.left + 18, area.top, area.right, area.bottom}, DT_LEFT | DT_VCENTER);
+        return;
+    }
+    COLORREF color = control->look == Look::MainButton ? accent : BUTTON_COLOR;
+    if (disabled) color = FIELD_COLOR;
+    else if (pressed) color = RGB(GetRValue(color) * 3 / 4, GetGValue(color) * 3 / 4, GetBValue(color) * 3 / 4);
+    fillRound(item.hDC, area, 6, focus ? RGB(200, 200, 200) : color);
+    if (focus) fillRound(item.hDC, {area.left + 1, area.top + 1, area.right - 1, area.bottom - 1}, 5, color);
+    drawText(item.hDC, settingsFont(15, control->look == Look::MainButton),
+             disabled ? RGB(130, 130, 130) : textOn(color), text, area, DT_CENTER | DT_VCENTER);
+}
+
+// The colors of texts and text boxes.
+LRESULT colorControl(HDC dc, HWND window, bool edit) {
+    static HBRUSH dark = CreateSolidBrush(DARK), field = CreateSolidBrush(FIELD_COLOR);
+    const Control* control = findControl(window);
+    COLORREF color = RGB(255, 255, 255);
+    if (window == g_colorExample) color = g_chosenColor;
+    else if (control && control->look == Look::Hint) color = RGB(160, 160, 160);
+    SetTextColor(dc, color);
+    SetBkColor(dc, edit ? FIELD_COLOR : DARK);
+    return reinterpret_cast<LRESULT>(edit ? field : dark);
+}
+
+void darkTitleBar(HWND window) {
+    HRESULT (WINAPI* setAttribute)(HWND, DWORD, const void*, DWORD) = nullptr;
+    HMODULE library = LoadLibraryW(L"dwmapi.dll");
+    BOOL on = TRUE;
+    if (library && loadFunction(library, "DwmSetWindowAttribute", setAttribute)) setAttribute(window, 20, &on, sizeof(on));
+}
+
+void openLink(const wchar_t* link) {
+    ShellExecuteW(nullptr, L"open", link, nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void showSpotifyStatus() {
+    AcquireSRWLockShared(&g_spotifyLock);
+    bool connected = !g_refreshToken.empty();
+    ReleaseSRWLockShared(&g_spotifyLock);
+    SetWindowTextW(g_spotifyText, connected ? L"Next songs and playlists: connected. Your Client ID:"
+                                            : L"Next songs and playlists: not connected. Click Connect to start.");
+}
+
+// The search bar needs Everything, so say it if you don't have it.
+void showEverythingStatus() {
+    const bool running = everythingWindow() != nullptr;
+    const bool found = running || !everythingPath().empty();
+    SetWindowTextW(g_everythingText, running ? L"On. It uses Everything, which is running."
+                                   : found ? L"Everything is installed. It starts when you open the menu."
+                                           : L"Off: you don't have Everything, a free program that finds files.");
+    EnableWindow(g_everythingButton, !found);
+    EnableWindow(g_recheckButton, !found);
 }
 
 void showSettings() {
     closeMenu();
+    showPage(PAGE_SPOTIFY);
     // Switch the keybinds off meanwhile, so you can press the same keys again.
     unregisterAll();
     for (const Action& action : g_actions) chooseKeybind(action.keyBox, action.keybind);
     setCheck(g_startupCheck, g_settings.startup);
+    setCheck(g_updatesCheck, g_settings.updates);
     setCheck(g_spotifyCheck, g_settings.spotify);
     setCheck(g_overlayCheck, g_settings.overlay);
     setCheck(g_overlayMoreCheck, g_settings.overlayMore);
@@ -4185,6 +4559,9 @@ void showSettings() {
     setCheck(g_notifyCheck, g_settings.notify);
     SetWindowTextW(g_folderBox, g_settings.folder.c_str());
     SetWindowTextW(g_clientBox, widen(g_clientId).c_str());
+    enableChoices();
+    showSpotifyStatus();
+    showEverythingStatus();
     ShowWindow(g_window, SW_SHOWNORMAL);
     SetForegroundWindow(g_window);
     SetFocus(g_actions[0].keyBox);
@@ -4199,6 +4576,7 @@ void warnAbout(int index, const wchar_t* text) {
     wchar_t message[300];
     wsprintfW(message, L"%s: %s", g_actions[index].label, text);
     warn(message);
+    showPage(pageOf(g_actions[index].keyBox));
     SetFocus(g_actions[index].keyBox);
 }
 
@@ -4338,6 +4716,7 @@ bool checkKeybinds(const WORD (&chosen)[ACTION_COUNT], const Settings& settings)
 void saveSettings() {
     Settings changed;
     changed.startup     = isChecked(g_startupCheck);
+    changed.updates     = isChecked(g_updatesCheck);
     changed.spotify     = isChecked(g_spotifyCheck);
     changed.overlay     = isChecked(g_overlayCheck);
     changed.overlayMore = isChecked(g_overlayMoreCheck);
@@ -4358,6 +4737,7 @@ void saveSettings() {
     if (!checkKeybinds(active, changed)) return;
     if (changed.screenshots && !makeFolder(changed.folder)) {
         warn(L"That screenshots folder can't be used. Pick a different one.");
+        showPage(PAGE_SCREENSHOTS);
         SetFocus(g_folderBox);
         return;
     }
@@ -4395,62 +4775,82 @@ void cancelSettings() {
 
 void createControls(HWND window) {
     HINSTANCE instance = GetModuleHandleW(nullptr);
-    auto add = [&](const wchar_t* type, const wchar_t* text, DWORD style,
-                   int x, int y, int width, int height, int id) {
-        HWND control = CreateWindowExW(0, type, text, WS_CHILD | WS_VISIBLE | style,
-                                       x, y, width, height, window,
-                                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                                       instance, nullptr);
-        SendMessageW(control, WM_SETFONT,
-                     reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    g_controls.clear();
+    int page = PAGE_ALWAYS;
+    auto add = [&](Look look, const wchar_t* text, int x, int y, int width, int height, int id) {
+        const bool field = look == Look::Field, label = look == Look::Label || look == Look::Hint;
+        DWORD style = WS_CHILD | (page == PAGE_ALWAYS || page == g_page ? WS_VISIBLE : 0);
+        if (field) style |= WS_TABSTOP | ES_AUTOHSCROLL;
+        else if (!label) style |= WS_TABSTOP | BS_OWNERDRAW;
+        RECT area = {x, y, x + width, y + height};
+        // A text box is smaller than its field, so that its text is in the middle.
+        HWND control = CreateWindowExW(0, field ? L"EDIT" : label ? L"STATIC" : L"BUTTON", text, style,
+                                       field ? x + 10 : x, field ? y + 5 : y, field ? width - 20 : width,
+                                       field ? height - 9 : height, window,
+                                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(settingsFont(look == Look::Hint ? 13 : 15, false)), TRUE);
+        g_controls.push_back({control, page, look, area, false});
         return control;
     };
-
-    add(L"BUTTON", L"Spotify", BS_GROUPBOX, 10, 8, 320, 326, 0);
-    g_spotifyCheck = add(L"BUTTON", L"Use these keybinds", BS_AUTOCHECKBOX | WS_TABSTOP,
-                         22, 28, 290, 20, 0);
-    add(L"STATIC", L"Click a box, then press a key or mouse button.", 0, 22, 52, 290, 18, 0);
-    int y = 72;
-    auto addKeyBox = [&](int action, const wchar_t* label, int top, int left = 22) {
-        add(L"STATIC", label, 0, left, top + 4, 90, 18, 0);
-        HWND box = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP, left + 94, top, 200, 24, ID_KEYBOX + action);
+    constexpr int LEFT = 184, WIDE = 472, MIDDLE = 318, LAST = 576;
+    auto addKeyBox = [&](int action, const wchar_t* label, int y) {
+        add(Look::Label, label, LEFT, y + 5, 130, 20, 0);
+        HWND box = add(Look::Field, L"", MIDDLE, y, 248, 30, ID_KEYBOX + action);
         g_editProc = reinterpret_cast<WNDPROC>(
             SetWindowLongPtrW(box, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(keyBoxProc)));
         g_actions[action].keyBox = box;
+        add(Look::Button, L"Clear", LAST, y, 80, 30, ID_CLEAR + action);
     };
-    for (int i = 0; i < MIXER_ACTION; i++, y += 32) addKeyBox(i, g_actions[i].label, y);
-    g_overlayCheck = add(L"BUTTON", L"Show the song when you skip or pause", BS_AUTOCHECKBOX | WS_TABSTOP,
-                         22, 233, 290, 20, 0);
-    g_overlayMoreCheck = add(L"BUTTON", L"Also show the next songs and playlists", BS_AUTOCHECKBOX | WS_TABSTOP,
-                             38, 255, 274, 20, 0);
-    add(L"STATIC", L"Spotify Client ID, for the next songs and playlists:", 0, 22, 280, 290, 18, 0);
-    g_clientBox = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 22, 299, 210, 24, 0);
-    add(L"BUTTON", L"Connect", WS_TABSTOP, 240, 298, 76, 26, ID_CONNECT);
 
-    // The second column.
-    add(L"BUTTON", L"CTools menu", BS_GROUPBOX, 340, 8, 320, 146, 0);
-    g_mixerCheck = add(L"BUTTON", L"Volumes, search, folders, windows and Spotify",
-                       BS_AUTOCHECKBOX | WS_TABSTOP, 352, 28, 290, 20, 0);
-    addKeyBox(MIXER_ACTION, L"Open / close", 54, 352);
-    addKeyBox(HOLD_ACTION, g_actions[HOLD_ACTION].label, 86, 352);
-    add(L"BUTTON", L"Accent color...", WS_TABSTOP, 352, 117, 90, 26, ID_COLOR);
-    g_colorExample = add(L"STATIC", L"Bars and headings", SS_CENTER | SS_CENTERIMAGE, 446, 118, 200, 24, 0);
+    g_updateButton = add(Look::Button, L"Check for updates", 212, 18, 150, 30, ID_UPDATE);
+    g_updateText = add(Look::Hint, L"", 374, 17, 290, 34, 0);
+    const wchar_t* pages[PAGE_COUNT] = {L"Spotify", L"Menu", L"Screenshots", L"General"};
+    for (int i = 0; i < PAGE_COUNT; i++) add(Look::Tab, pages[i], 12, HEADER + 16 + i * 40, SIDEBAR - 24, 34, ID_TAB + i);
 
-    add(L"BUTTON", L"Swap everything on your two screens", BS_GROUPBOX, 340, 162, 320, 52, 0);
-    addKeyBox(SWAP_ACTION, L"Swap", 181, 352);
+    page = PAGE_SPOTIFY;
+    g_spotifyCheck = add(Look::Toggle, L"Use the Spotify keybinds", LEFT, 78, WIDE, 30, ID_TOGGLE);
+    add(Look::Hint, L"Click a box, then press a key or mouse button.", LEFT, 110, WIDE, 18, 0);
+    for (int i = 0; i < MIXER_ACTION; i++) addKeyBox(i, g_actions[i].label, 134 + i * 35);
+    g_overlayCheck = add(Look::Toggle, L"Show the song when you skip or pause", LEFT, 314, WIDE, 30, ID_TOGGLE);
+    g_overlayMoreCheck = add(Look::Toggle, L"Also show the next songs and playlists", LEFT, 346, WIDE, 30, ID_TOGGLE);
+    g_spotifyText = add(Look::Hint, L"", LEFT, 384, WIDE, 18, 0);
+    g_clientBox = add(Look::Field, L"", LEFT, 404, 356, 30, 0);
+    add(Look::Button, L"Connect", 550, 404, 106, 30, ID_CONNECT);
 
-    add(L"BUTTON", L"Screenshots", BS_GROUPBOX, 340, 222, 320, 112, 0);
-    g_screenshotsCheck = add(L"BUTTON", L"Save screenshots automatically",
-                             BS_AUTOCHECKBOX | WS_TABSTOP, 352, 242, 290, 20, 0);
-    g_notifyCheck = add(L"BUTTON", L"Show a notification", BS_AUTOCHECKBOX | WS_TABSTOP,
-                        352, 266, 290, 20, 0);
-    g_folderBox = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 352, 295, 210, 24, 0);
-    add(L"BUTTON", L"Browse...", WS_TABSTOP, 570, 294, 76, 26, ID_BROWSE);
+    page = PAGE_MENU;
+    g_mixerCheck = add(Look::Toggle, L"Use the CTools menu", LEFT, 78, WIDE, 30, ID_TOGGLE);
+    add(Look::Hint, L"Volumes, search, folders, windows and your Spotify song.", LEFT, 110, WIDE, 18, 0);
+    addKeyBox(MIXER_ACTION, L"Open / close", 134);
+    addKeyBox(HOLD_ACTION, g_actions[HOLD_ACTION].label, 169);
+    add(Look::Hint, L"Hold that button and press a letter to open a program.", LEFT, 202, WIDE, 18, 0);
+    addKeyBox(SWAP_ACTION, g_actions[SWAP_ACTION].label, 230);
+    add(Look::Hint, L"Swaps everything on your two monitors.", LEFT, 263, WIDE, 18, 0);
+    add(Look::Label, L"Accent color", LEFT, 298, 130, 20, 0);
+    g_colorExample = add(Look::Label, L"Bars and headings", MIDDLE + 10, 298, 238, 20, 0);
+    add(Look::Button, L"Change", LAST, 293, 80, 30, ID_COLOR);
+    add(Look::Label, L"Search bar", LEFT, 344, WIDE, 20, 0);
+    g_everythingText = add(Look::Hint, L"", LEFT, 366, WIDE, 18, 0);
+    g_everythingButton = add(Look::Button, L"Download Everything", LEFT, 392, 170, 30, ID_EVERYTHING);
+    g_recheckButton = add(Look::Button, L"Check again", 364, 392, 110, 30, ID_RECHECK);
 
-    g_startupCheck = add(L"BUTTON", L"Run at startup", BS_AUTOCHECKBOX | WS_TABSTOP,
-                         14, 348, 130, 20, 0);
-    add(L"BUTTON", L"Save", BS_DEFPUSHBUTTON | WS_TABSTOP, 490, 345, 80, 26, ID_SAVE);
-    add(L"BUTTON", L"Cancel", WS_TABSTOP, 580, 345, 80, 26, ID_CANCEL);
+    page = PAGE_SCREENSHOTS;
+    g_screenshotsCheck = add(Look::Toggle, L"Save screenshots automatically", LEFT, 78, WIDE, 30, ID_TOGGLE);
+    g_notifyCheck = add(Look::Toggle, L"Show a notification", LEFT, 110, WIDE, 30, ID_TOGGLE);
+    add(Look::Label, L"Save them in", LEFT, 156, WIDE, 20, 0);
+    g_folderBox = add(Look::Field, L"", LEFT, 180, 356, 30, 0);
+    add(Look::Button, L"Browse...", 550, 180, 106, 30, ID_BROWSE);
+    add(Look::Button, L"Open folder", LEFT, 222, 120, 30, ID_OPEN_FOLDER);
+
+    page = PAGE_GENERAL;
+    g_startupCheck = add(Look::Toggle, L"Start together with Windows", LEFT, 78, WIDE, 30, ID_TOGGLE);
+    g_updatesCheck = add(Look::Toggle, L"Install updates automatically", LEFT, 110, WIDE, 30, ID_TOGGLE);
+    add(Look::Hint, L"Updates only come from the CTools page on GitHub.", LEFT, 142, WIDE, 18, 0);
+    add(Look::Button, L"CTools on GitHub", LEFT, 176, 150, 30, ID_GITHUB);
+    add(Look::Button, L"Open settings folder", 344, 176, 170, 30, ID_OPEN_SETTINGS);
+
+    page = PAGE_ALWAYS;
+    add(Look::Button, L"Cancel", 466, 454, 90, 32, ID_CANCEL);
+    add(Look::MainButton, L"Save", 566, 454, 90, 32, ID_SAVE);
 }
 
 // ---------- window messages ----------
@@ -4512,6 +4912,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             SetEvent(g_queueWork);
         }
         else if (wParam == MIXER_TIMER) menuTick();
+        else if (wParam == UPDATE_TIMER) {
+            if (isQuiet()) startNewVersion();
+        }
         else if (wParam == HOLD_TIMER) {
             if (GetAsyncKeyState(g_holdKey) & 0x8000) return 0; // still down
             KillTimer(window, HOLD_TIMER);
@@ -4583,17 +4986,32 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
 
-    case WM_CTLCOLORSTATIC: // shows the chosen color on the background of the menu
-        if (reinterpret_cast<HWND>(lParam) == g_colorExample) {
-            static HBRUSH background = CreateSolidBrush(RGB(24, 24, 24));
-            SetTextColor(reinterpret_cast<HDC>(wParam), g_chosenColor);
-            SetBkColor(reinterpret_cast<HDC>(wParam), RGB(24, 24, 24));
-            return reinterpret_cast<LRESULT>(background);
-        }
+    case WM_PAINT:
+        paintWindow(window, SETTINGS_WIDTH, SETTINGS_HEIGHT, drawSettings);
+        return 0;
+
+    case WM_DRAWITEM:
+        drawControl(*reinterpret_cast<DRAWITEMSTRUCT*>(lParam));
+        return TRUE;
+
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+        return colorControl(reinterpret_cast<HDC>(wParam), reinterpret_cast<HWND>(lParam), message == WM_CTLCOLOREDIT);
+
+    case WM_ACTIVATE: // you may just have installed Everything
+        if (LOWORD(wParam) != WA_INACTIVE && IsWindowVisible(window)) showEverythingStatus();
         break;
+
+    case WM_UPDATE: {
+        auto* version = reinterpret_cast<std::wstring*>(lParam);
+        updateArrived(static_cast<UpdateResult>(wParam), *version);
+        delete version;
+        return 0;
+    }
 
     case WM_LOGIN:
         if (wParam) g_justConnected = true;
+        showSpotifyStatus();
         if (wParam && g_queueWork) SetEvent(g_queueWork); // get the queue and playlists right away
         MessageBoxW(window, wParam ? L"Connected! The CTools menu now shows the next 3 songs and your playlists."
                                    : L"Connecting to Spotify didn't work. Check the Client ID and the Redirect URI, and try again.",
@@ -4617,7 +5035,21 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
 
     case WM_COMMAND:
+        if (LOWORD(wParam) >= ID_TAB && LOWORD(wParam) < ID_TAB + PAGE_COUNT) showPage(LOWORD(wParam) - ID_TAB);
+        if (LOWORD(wParam) >= ID_CLEAR && LOWORD(wParam) < ID_CLEAR + ACTION_COUNT) {
+            chooseKeybind(g_actions[LOWORD(wParam) - ID_CLEAR].keyBox, 0);
+        }
         switch (LOWORD(wParam)) {
+        case ID_TOGGLE:
+            setCheck(reinterpret_cast<HWND>(lParam), !isChecked(reinterpret_cast<HWND>(lParam)));
+            enableChoices();
+            break;
+        case ID_UPDATE:     updateClicked(); break;
+        case ID_EVERYTHING: openLink(L"https://www.voidtools.com/downloads/"); break;
+        case ID_RECHECK:    showEverythingStatus(); break;
+        case ID_OPEN_SETTINGS: openLink(SETTINGS_FOLDER); break;
+        case ID_GITHUB:     openLink(GITHUB_PAGE); break;
+        case ID_OPEN_FOLDER: openScreenshotFolder(); break;
         case ID_SAVE:     saveSettings();   break;
         case ID_CANCEL:   cancelSettings(); break;
         case ID_BROWSE:     browseFolder(); break;
@@ -4757,9 +5189,19 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR commandLine, int) {
         return 0;
     }
 
+    // The old version started this one after an update, and quits now.
+    const bool updated = commandLine && std::strstr(commandLine, "--updated");
+    if (updated) closeRunningCTools();
+
     // Only one copy may run. Starting it again just opens the settings window.
-    CreateMutexW(nullptr, FALSE, L"CTools_single_instance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    bool alone = false;
+    for (int i = 0; !alone && i < (updated ? 50 : 1); i++) {
+        if (i > 0) Sleep(100);
+        HANDLE mutex = CreateMutexW(nullptr, FALSE, L"CTools_single_instance");
+        alone = GetLastError() != ERROR_ALREADY_EXISTS;
+        if (!alone && mutex) CloseHandle(mutex);
+    }
+    if (!alone) {
         HWND running = FindWindowW(L"CToolsWindow", nullptr);
         if (running) {
             DWORD process = 0;
@@ -4772,6 +5214,13 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR commandLine, int) {
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); // for the "Browse..." window
     replaceOldPrograms();
+    DeleteFileW(oldExe().c_str()); // from the last update
+    if (updated) addToAppList();   // shows the new version there
+
+    // For drawing round corners in the settings.
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token = 0;
+    Gdiplus::GdiplusStartup(&token, &input, nullptr);
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
@@ -4779,18 +5228,19 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR commandLine, int) {
     windowClass.lpfnWndProc = windowProc;
     windowClass.hInstance = instance;
     windowClass.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
-    windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    windowClass.hbrBackground = CreateSolidBrush(DARK);
     windowClass.lpszClassName = L"CToolsWindow";
     RegisterClassW(&windowClass);
 
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    RECT size = {0, 0, 670, 381}; // the inside; this adds the title bar and borders
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    RECT size = {0, 0, SETTINGS_WIDTH, SETTINGS_HEIGHT}; // the inside; this adds the title bar and borders
     AdjustWindowRect(&size, style, FALSE);
     g_window = CreateWindowExW(0, windowClass.lpszClassName, APP_NAME,
                                style, CW_USEDEFAULT, CW_USEDEFAULT,
                                size.right - size.left, size.bottom - size.top,
                                nullptr, nullptr, instance, nullptr);
     if (!g_window) return 1;
+    darkTitleBar(g_window);
     addTrayIcon();
     startReader();
     createMixer(instance);
@@ -4818,6 +5268,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR commandLine, int) {
 
     if (firstRun) showSettings();
     else activateKeybinds();
+    startUpdates();
+    if (updated) notify(L"CTools is updated", std::wstring(L"You now have version ") + VERSION + L".");
 
     // GetMessage sleeps until something happens, so this uses no CPU while waiting.
     MSG message;

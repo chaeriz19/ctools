@@ -1,0 +1,7 @@
+# Your own settings, with your Spotify login. Never upload these.
+settings.ini
+
+# Upload the program as a release, not here.
+*.exe
+*.new
+*.old
