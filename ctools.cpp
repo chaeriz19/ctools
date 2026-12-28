@@ -5,12 +5,15 @@
 //   Menu:        one key opens it. Go through it with Ctrl taps or the mouse.
 //                - volume: every app that makes sound (green) or did before
 //                  (yellow); scroll to change it
-//                - search: finds any file, if you have Everything installed
+//                - search: does math, and finds any file if you have Everything
 //                - the folders you opened last, and your open windows
 //                - the current song, the next three, and your playlists
+//                - the apps you used last
 //   Windows:     hold a button + a letter to jump to a program.
 //   Screens:     swaps everything on your two monitors with one keybind.
 //   Screenshots: saves every screenshot you make as a PNG, with a notification.
+//
+// The settings show the menu around them, and there you can drag its parts around.
 //
 // Everything you choose is saved in C:\ctools\settings.ini.
 // CTools lives as an icon next to the clock. Click it for the settings.
@@ -47,10 +50,13 @@
 #include <audioclient.h>
 #include <audiopolicy.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <initializer_list>
 #include <map>
 #include <string>
@@ -62,7 +68,7 @@ const wchar_t* const APP_NAME     = L"CTools";
 const wchar_t* const SETTINGS_FOLDER = L"C:\\ctools";
 const wchar_t* const SETTINGS_FILE   = L"C:\\ctools\\settings.ini";
 const wchar_t* const INSTALLED_EXE   = L"C:\\ctools\\ctools.exe";
-const wchar_t* const VERSION         = L"1.8"; // the same as the release on GitHub
+const wchar_t* const VERSION         = L"1.9"; // the same as the release on GitHub
 // Updates only come from the releases of this page.
 const wchar_t* const GITHUB_PAGE     = L"https://github.com/chaeriz19/ctools";
 const wchar_t* const GITHUB_LATEST   = L"/repos/chaeriz19/ctools/releases/latest";
@@ -93,6 +99,7 @@ constexpr UINT WM_COVER = WM_APP + 14;    // it also has an album cover
 constexpr UINT WM_LOGIN = WM_APP + 11;     // logging in to Spotify is done
 constexpr UINT WM_PICKED = WM_APP + 16;   // you clicked while picking a color
 constexpr UINT WM_UPDATE = WM_APP + 15;   // the update thread is done checking
+constexpr UINT WM_DRAW_BLOCK = WM_APP + 17; // a part of the menu has to be drawn again
 constexpr UINT WM_NEW_CONFIG = WM_APP + 5; // tells that thread about new settings
 
 constexpr int ID_SAVE     = IDOK;     // Enter presses this button
@@ -101,7 +108,11 @@ constexpr int ID_KEYBOX   = 100; // 100, 101, ...: one box per action
 constexpr int ID_BROWSE     = 150;
 constexpr int ID_CONNECT    = 151;
 constexpr int ID_COLOR      = 152;
+constexpr int ID_TEXT       = 153; // the two sliders
+constexpr int ID_BACKGROUND = 154;
+constexpr int ID_RESET      = 155;
 constexpr int LETTER_ID     = 1000; // keybinds 1000 + a letter: see startLetters
+constexpr int LETTER_ID2    = 2000; // the same, while you also hold Ctrl, Shift or Alt
 
 constexpr UINT_PTR PICK_TIMER = 9;    // runs while you pick a color
 constexpr UINT_PTR UPDATE_TIMER = 8;  // waits for a quiet moment to start the new version
@@ -112,9 +123,11 @@ constexpr int PANEL_VOLUME  = 0;
 constexpr int PANEL_SEARCH  = 1;
 constexpr int PANEL_FOLDERS = 2;
 constexpr int PANEL_WINDOWS = 3;
-constexpr int PANEL_PLAYLISTS = 4;
-constexpr int PANEL_HEART   = 5; // likes the song
-constexpr int PANEL_COUNT   = 6;
+constexpr int PANEL_QUEUE   = 4; // the next songs
+constexpr int PANEL_PLAYLISTS = 5;
+constexpr int PANEL_HEART   = 6; // likes the song
+constexpr int PANEL_APPS    = 7;
+constexpr int PANEL_COUNT   = 8;
 
 constexpr int ICON_ID       = 1;   // the number in ctools.rc
 constexpr int ID_TAB        = 160; // one for each page of the settings
@@ -137,6 +150,29 @@ constexpr int MENU_QUIT     = 203;
 
 constexpr COLORREF ACCENT_COLOR = RGB(30, 215, 96); // green, until you choose another one
 
+constexpr int MIN_TEXT = 40; // less than this is hard to read
+
+// The parts of the menu that you can drag to another place.
+constexpr int BLOCK_VOLUME = 0;
+constexpr int BLOCK_SEARCH = 1;
+constexpr int BLOCK_LISTS = 2;
+constexpr int BLOCK_SPOTIFY = 3;
+constexpr int BLOCK_APPS = 4;
+constexpr int BLOCK_COUNT = 5;
+const wchar_t* const BLOCK_NAMES[BLOCK_COUNT] = {L"Volume", L"Search", L"Lists", L"Spotify", L"Apps"}; // in settings.ini
+
+// Counted from the nearest side of the screen, so that it also works on another screen.
+struct Place {
+    bool own = false; // you dragged it; otherwise it's at its normal place
+    int side = 0;     // 0 = x is from the left, 1 = from the middle, 2 = from the right
+    int x = 0;
+    bool low = false; // y is from the bottom instead of the top
+    int y = 0;
+    bool operator==(const Place& other) const {
+        return own == other.own && side == other.side && x == other.x && low == other.low && y == other.y;
+    }
+};
+
 struct Settings {
     bool startup = true;       // start with Windows
     bool updates = true;       // install new versions automatically
@@ -145,12 +181,21 @@ struct Settings {
     bool overlayMore = true;   // and also the next songs and the playlists
     bool mixer = true;         // the menu
     COLORREF accentColor = ACCENT_COLOR; // of the bars and headings in the menu
+    bool windowsColor = false; // Windows gets the same color
+    int textOpacity = 100;     // of the menu and the overlay, in percent
+    int backgroundOpacity = 98;
+    std::array<Place, BLOCK_COUNT> places;
     bool pickRgb = false;      // the color picker copies rgb() instead of #hex
     bool screenshots = true;   // save screenshots
     bool notify = true;        // show a notification for each one
     std::wstring folder = L"D:\\Screenshots";
 };
 Settings g_settings;
+
+// While the settings are open, the menu shows what you chose there but didn't save yet.
+bool g_preview = false;
+Settings g_chosen;
+const Settings& look() { return g_preview ? g_chosen : g_settings; }
 
 // ---------- the actions ----------
 
@@ -160,10 +205,12 @@ struct Action {
     const wchar_t* label;        // text in the settings window
     const wchar_t* settingName; // its name in settings.ini
     Command command;             // what it does in Spotify
-    WORD keybind;                // low byte = key, high byte = Ctrl/Shift/Alt, 0 = none
+    // The key you press last, then Ctrl/Shift/Alt, and then up to two other keys that
+    // have to be down already. One byte each. 0 = none.
+    DWORD keybind;
     int  pending;                // presses waiting until Ctrl/Shift/Alt are released
     HWND keyBox;                 // its box in the settings window
-    WORD chosen;                 // what that box shows now, not saved yet
+    DWORD chosen;                // what that box shows now, not saved yet
 };
 
 Action g_actions[] = {
@@ -203,10 +250,13 @@ const wchar_t* sectionOf(const Action& action) {
 HWND g_window = nullptr;
 std::atomic<bool> g_mixerOpen{false};  // the menu is open
 HHOOK g_mouseHook = nullptr;           // only set while a mouse button is in use
-WORD g_mouseBinds[ACTION_COUNT] = {}; // the mouse keybinds that are active now
+DWORD g_mouseBinds[ACTION_COUNT] = {}; // the active keybinds that end with a mouse button
+DWORD g_keyCombos[ACTION_COUNT] = {};  // and with a key, if you have to hold other keys too
+HHOOK g_keyHook = nullptr;             // only set while there are any of those
 void closePicker();
 
-BYTE g_holdKey = 0; // the key or mouse button to hold for the letters, 0 = none
+DWORD g_holdBind = 0; // what to hold for the letters, 0 = nothing
+BYTE g_holdKey = 0;   // its last key or mouse button
 WNDPROC g_editProc = nullptr;          // the normal behaviour of a text box
 UINT g_taskbarCreated = 0; // Windows broadcasts this when the taskbar (re)starts
 
@@ -259,6 +309,18 @@ void loadSettings() {
     g_settings.mixer       = readNumber(L"Mixer", L"Enabled", 1) != 0;
     g_settings.pickRgb     = readNumber(L"ColorPicker", L"Rgb", 0) != 0;
     g_settings.accentColor = readColor(L"Menu", L"AccentColor", ACCENT_COLOR);
+    g_settings.windowsColor = readNumber(L"Menu", L"WindowsColor", 0) != 0;
+    g_settings.textOpacity = (std::max)(MIN_TEXT, (std::min)(readNumber(L"Menu", L"TextOpacity", 100), 100));
+    g_settings.backgroundOpacity = (std::max)(0, (std::min)(readNumber(L"Menu", L"BackgroundOpacity", 98), 100));
+    for (int i = 0; i < BLOCK_COUNT; i++) {
+        wchar_t text[60] = L"";
+        GetPrivateProfileStringW(L"Layout", BLOCK_NAMES[i], L"", text, ARRAYSIZE(text), SETTINGS_FILE);
+        int side = 0, x = 0, low = 0, y = 0;
+        Place place;
+        if (std::swscanf(text, L"%d,%d,%d,%d", &side, &x, &low, &y) == 4 && side >= 0 && side <= 2 &&
+            std::abs(x) < 20000 && std::abs(y) < 20000) place = {true, side, x, low != 0, y};
+        g_settings.places[i] = place;
+    }
     g_settings.screenshots = readNumber(L"Screenshots", L"Enabled", 1) != 0;
     g_settings.notify      = readNumber(L"Screenshots", L"Notification", 1) != 0;
 
@@ -268,7 +330,9 @@ void loadSettings() {
     g_settings.folder = folder;
 
     for (Action& action : g_actions) {
-        action.keybind = static_cast<WORD>(readNumber(sectionOf(action), action.settingName, action.keybind));
+        wchar_t text[20] = L"";
+        GetPrivateProfileStringW(sectionOf(action), action.settingName, L"", text, ARRAYSIZE(text), SETTINGS_FILE);
+        if (text[0]) action.keybind = std::wcstoul(text, nullptr, 10);
     }
 }
 
@@ -298,6 +362,15 @@ bool writeSettings() {
     ok = writeText(L"Mixer", L"Enabled", yesNo(g_settings.mixer)) && ok;
     ok = writeText(L"ColorPicker", L"Rgb", yesNo(g_settings.pickRgb)) && ok;
     ok = writeText(L"Menu", L"AccentColor", colorToText(g_settings.accentColor)) && ok;
+    ok = writeText(L"Menu", L"WindowsColor", yesNo(g_settings.windowsColor)) && ok;
+    ok = writeText(L"Menu", L"TextOpacity", std::to_wstring(g_settings.textOpacity)) && ok;
+    ok = writeText(L"Menu", L"BackgroundOpacity", std::to_wstring(g_settings.backgroundOpacity)) && ok;
+    for (int i = 0; i < BLOCK_COUNT; i++) {
+        const Place& place = g_settings.places[i];
+        const std::wstring text = std::to_wstring(place.side) + L"," + std::to_wstring(place.x) + L"," +
+                                  yesNo(place.low) + L"," + std::to_wstring(place.y);
+        ok = writeText(L"Layout", BLOCK_NAMES[i], place.own ? text : L"") && ok;
+    }
     ok = writeText(L"Screenshots", L"Enabled", yesNo(g_settings.screenshots)) && ok;
     ok = writeText(L"Screenshots", L"Notification", yesNo(g_settings.notify)) && ok;
     ok = writeText(L"Screenshots", L"Folder", g_settings.folder) && ok;
@@ -337,7 +410,7 @@ void importMusicKey() {
         DWORD size = sizeof(value);
         if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\MusicKey", action.settingName,
                          RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS) {
-            action.keybind = static_cast<WORD>(value);
+            action.keybind = value;
         }
     }
 }
@@ -375,9 +448,54 @@ BYTE heldModifiers() {
     return flags;
 }
 
-bool g_swallowed[256] = {}; // mouse buttons we kept for ourselves and that are still down
+bool g_swallowed[256] = {}; // keys and mouse buttons we kept for ourselves and that are still down
 
-int g_heldAction[256] = {}; // which action belongs to it, or -1
+bool isDown(BYTE key) { return g_swallowed[key] || (GetAsyncKeyState(key) & 0x8000) != 0; }
+
+constexpr BYTE MODIFIERS = HOTKEYF_CONTROL | HOTKEYF_SHIFT | HOTKEYF_ALT;
+bool isCombination(DWORD keybind) { return HIWORD(keybind) != 0; } // more than Ctrl/Shift/Alt + one key
+
+// Does pressing this key now complete the keybind?
+bool completes(DWORD keybind, BYTE key, bool anyModifiers = false) {
+    if (keybind == 0 || LOBYTE(keybind) != key) return false;
+    if (!anyModifiers && (HIBYTE(keybind) & MODIFIERS) != heldModifiers()) return false;
+    for (BYTE other : {LOBYTE(HIWORD(keybind)), HIBYTE(HIWORD(keybind))}) {
+        if (other != 0 && !isDown(other)) return false;
+    }
+    return true;
+}
+
+// The action for this key, or -1. With side button 1 held, "side button 1 + 2" goes
+// before "side button 2".
+int actionFor(const DWORD (&keybinds)[ACTION_COUNT], BYTE key) {
+    int best = -1;
+    for (int i = 0; i < ACTION_COUNT; i++) {
+        if (!completes(keybinds[i], key)) continue;
+        if (best < 0 || HIWORD(keybinds[i]) > 0) best = i;
+    }
+    return best;
+}
+
+// Is it a mouse button that you hold for a combination?
+bool isHeldPart(BYTE button) {
+    for (int i = 0; i < ACTION_COUNT; i++) {
+        for (DWORD keybind : {g_mouseBinds[i], g_keyCombos[i]}) {
+            if (LOBYTE(HIWORD(keybind)) == button || HIBYTE(HIWORD(keybind)) == button) return true;
+        }
+    }
+    return false;
+}
+
+constexpr int NO_ACTION = -1;
+constexpr int NORMAL_CLICK = -2; // you didn't use it in a combination after all: click it again
+constexpr ULONG_PTR OUR_CLICK = 0xC7001; // marks that click, so that the hook leaves it alone
+
+int g_heldAction[256] = {}; // which action belongs to it, or one of the two above
+
+// The buttons you're holding are part of a combination now, so letting go does nothing.
+void useHeldButtons(DWORD keybind) {
+    for (BYTE other : {LOBYTE(HIWORD(keybind)), HIBYTE(HIWORD(keybind))}) g_heldAction[other] = NO_ACTION;
+}
 bool g_leftSwallowed = false;
 bool g_rightSwallowed = false;
 
@@ -395,6 +513,7 @@ bool g_picking = false; // you are choosing a color: the next click is for that
 LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam) {
     if (code == HC_ACTION) {
         const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        if (info->dwExtraInfo == OUR_CLICK) return CallNextHookEx(nullptr, code, wParam, lParam);
         if (g_picking && (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN)) {
             const bool left = wParam == WM_LBUTTONDOWN;
             (left ? g_leftSwallowed : g_rightSwallowed) = true;
@@ -433,16 +552,15 @@ LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam) {
         }
 
         if (button != 0 && down) {
-            WORD pressed = MAKEWORD(button, heldModifiers());
-            int action = -1;
-            for (int i = 0; i < ACTION_COUNT; i++) {
-                if (g_mouseBinds[i] == pressed) action = i;
-            }
+            const int action = actionFor(g_mouseBinds, button);
             bool forMenu = button == VK_MBUTTON && menuClick(true);
-            bool forSwitching = button == g_holdKey && switchButtonWanted();
-            if (action >= 0 || forMenu || forSwitching) {
+            bool forSwitching = completes(g_holdBind, button, (HIBYTE(g_holdBind) & MODIFIERS) == 0) && switchButtonWanted();
+            const bool part = isHeldPart(button);
+            if (action >= 0 || forMenu || forSwitching || part) {
                 g_swallowed[button] = true;
-                g_heldAction[button] = forMenu ? -1 : action;
+                g_heldAction[button] = forMenu ? NO_ACTION : action;
+                if (part && action < 0 && !forMenu && !forSwitching) g_heldAction[button] = NORMAL_CLICK;
+                if (action >= 0) useHeldButtons(g_mouseBinds[action]);
                 if (forSwitching) startLetters();
                 return 1; // other programs don't get this click
             }
@@ -458,6 +576,28 @@ LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam) {
 }
 
 // ---------- the keybinds themselves ----------
+
+// Sees every key before other programs do. Only used for combinations like Q + W,
+// because RegisterHotKey doesn't know those.
+LRESULT CALLBACK keyHook(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HC_ACTION) {
+        const BYTE key = static_cast<BYTE>(reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam)->vkCode);
+        if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
+            if (g_swallowed[key]) return 1; // you're still holding it
+            const int action = actionFor(g_keyCombos, key);
+            if (action >= 0) {
+                g_swallowed[key] = true;
+                useHeldButtons(g_keyCombos[action]);
+                PostMessageW(g_window, WM_HOTKEY, action, 0);
+                return 1; // other programs don't get this key
+            }
+        } else if (g_swallowed[key]) {
+            g_swallowed[key] = false;
+            return 1;
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
 
 bool startMouseHook() {
     if (!g_mouseHook) {
@@ -475,22 +615,43 @@ void stopMouseHook() {
 void unregisterAll() {
     for (int i = 0; i < ACTION_COUNT; i++) {
         UnregisterHotKey(g_window, i);
-        g_mouseBinds[i] = 0;
+        g_mouseBinds[i] = g_keyCombos[i] = 0;
+    }
+    if (g_keyHook) UnhookWindowsHookEx(g_keyHook);
+    g_keyHook = nullptr;
+    for (int key = 0; key < 256; key++) {
+        if (!isMouseButton(static_cast<BYTE>(key))) g_swallowed[key] = false;
     }
     g_holdKey = 0;
+    g_holdBind = 0;
     KillTimer(g_window, HOLD_TIMER);
     stopLetters();
     stopMouseHook();
 }
 
+// The key box and RegisterHotKey use different numbers for Ctrl/Shift/Alt.
+UINT hotkeyModifiers(DWORD keybind) {
+    const BYTE flags = HIBYTE(keybind);
+    UINT modifiers = MOD_NOREPEAT; // holding the key counts as one press
+    if (flags & HOTKEYF_CONTROL) modifiers |= MOD_CONTROL;
+    if (flags & HOTKEYF_SHIFT)   modifiers |= MOD_SHIFT;
+    if (flags & HOTKEYF_ALT)     modifiers |= MOD_ALT;
+    return modifiers;
+}
+
+bool hasHeldButton(DWORD keybind) {
+    return isMouseButton(LOBYTE(HIWORD(keybind))) || isMouseButton(HIBYTE(HIWORD(keybind)));
+}
+
 // Returns the index of the first keybind that another program already uses,
 // or -1 if everything worked.
-int registerAll(const WORD (&keybinds)[ACTION_COUNT]) {
+int registerAll(const DWORD (&keybinds)[ACTION_COUNT]) {
     unregisterAll();
     for (int i = 0; i < ACTION_COUNT; i++) {
         if (keybinds[i] == 0) continue; // no keybind for this action
 
         if (i == HOLD_ACTION) {
+            g_holdBind = keybinds[i];
             g_holdKey = LOBYTE(keybinds[i]);
             if (isMouseButton(g_holdKey)) continue; // the hook starts below, if it's needed
         }
@@ -503,14 +664,17 @@ int registerAll(const WORD (&keybinds)[ACTION_COUNT]) {
             continue;
         }
 
-        // The key box and RegisterHotKey use different numbers for Ctrl/Shift/Alt.
-        BYTE flags = HIBYTE(keybinds[i]);
-        UINT modifiers = MOD_NOREPEAT; // holding the key counts as one press
-        if (flags & HOTKEYF_CONTROL) modifiers |= MOD_CONTROL;
-        if (flags & HOTKEYF_SHIFT)   modifiers |= MOD_SHIFT;
-        if (flags & HOTKEYF_ALT)     modifiers |= MOD_ALT;
-
-        if (!RegisterHotKey(g_window, i, modifiers, LOBYTE(keybinds[i]))) {
+        if (isCombination(keybinds[i])) {
+            if (!g_keyHook) g_keyHook = SetWindowsHookExW(WH_KEYBOARD_LL, keyHook, GetModuleHandleW(nullptr), 0);
+            if (!g_keyHook) {
+                unregisterAll();
+                return i;
+            }
+            g_keyCombos[i] = keybinds[i];
+            if (hasHeldButton(keybinds[i])) startMouseHook(); // to know that you're holding it
+            continue;
+        }
+        if (!RegisterHotKey(g_window, i, hotkeyModifiers(keybinds[i]), LOBYTE(keybinds[i]))) {
             unregisterAll();
             return i;
         }
@@ -520,7 +684,7 @@ int registerAll(const WORD (&keybinds)[ACTION_COUNT]) {
 }
 
 int registerCurrent() {
-    WORD keybinds[ACTION_COUNT];
+    DWORD keybinds[ACTION_COUNT];
     for (int i = 0; i < ACTION_COUNT; i++) {
         keybinds[i] = isTurnedOn(i, g_settings) ? g_actions[i].keybind : 0;
     }
@@ -529,7 +693,8 @@ int registerCurrent() {
 
 // A global keybind is taken away from every other program. So with a bare "P", or
 // Shift+P, you can't type that letter anymore. You may do that, but not by accident.
-bool blocksTyping(WORD keybind) {
+bool blocksTyping(DWORD keybind) {
+    if (isCombination(keybind)) return false; // on its own, the key still works
     if (HIBYTE(keybind) & (HOTKEYF_CONTROL | HOTKEYF_ALT)) return false;
     BYTE key = LOBYTE(keybind);
     bool letterOrDigit = (key >= '0' && key <= '9') || (key >= 'A' && key <= 'Z');
@@ -897,7 +1062,6 @@ RECT freeScreen(HMONITOR wanted) {
 
 // ---------- the overlay ----------
 
-constexpr BYTE OPACITY = 250; // of the menu and the overlay; 255 = not see-through at all
 constexpr int OVERLAY_WIDTH = 360;
 constexpr int OVERLAY_HEIGHT = 100;
 constexpr int OVERLAY_MARGIN = 20;  // distance from the corner of the screen
@@ -909,10 +1073,12 @@ RECT g_overlayScreen = {};
 wchar_t g_titleBefore[512] = L""; // Spotify's window title before a skip
 ULONGLONG g_skipUntil = 0;        // how long we wait for the new song
 bool g_waitForPlaying = false;    // you chose a playlist, so it has to start first
+std::wstring g_waitForTitle;      // you chose this song, so skip the ones before it
+bool isSong(const std::wstring& window, const std::wstring& title);
 
 // The overlay is the Spotify part of the menu, so these are in the menu section.
 void newSong(const Song& song);
-void showSpotify(int left, int top);
+void showSpotify();
 void hideSpotify();
 
 void formatTime(LONGLONG time, wchar_t (&text)[32]) {
@@ -926,7 +1092,14 @@ void drawText(HDC dc, HFONT font, COLORREF color, const wchar_t* text, RECT area
     DrawTextW(dc, text, -1, &area, align | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
+// The text and the background can each be see-through. To know which pixels are the
+// background, a part of the menu is also drawn with a black and a white one: see drawBlock.
+constexpr COLORREF BACKGROUND = RGB(24, 24, 24);
+constexpr COLORREF TEXT_BOX = RGB(45, 45, 45);
+int g_matte = 0; // 0 = the normal background, 1 = black, 2 = white
+
 void fill(HDC dc, RECT area, COLORREF color) {
+    if (g_matte != 0 && (color == BACKGROUND || color == TEXT_BOX)) color = g_matte == 1 ? RGB(0, 0, 0) : RGB(255, 255, 255);
     HBRUSH brush = CreateSolidBrush(color);
     FillRect(dc, &area, brush);
     DeleteObject(brush);
@@ -945,19 +1118,19 @@ void fillRound(HDC dc, const RECT& area, int radius, COLORREF color);
 
 void drawSong(HDC dc) {
     static HFONT big = CreateFontW(-18, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                                   CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                                   ANTIALIASED_QUALITY, 0, L"Segoe UI");
     static HFONT small_ = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                                      CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                                      ANTIALIASED_QUALITY, 0, L"Segoe UI");
     static HFONT tiny = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                                    CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    const COLORREF white = RGB(255, 255, 255), grey = RGB(180, 180, 180), accent = g_settings.accentColor;
+                                    ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    const COLORREF white = RGB(255, 255, 255), grey = RGB(180, 180, 180), accent = look().accentColor;
     const HBITMAP cover = currentCover();
     const int left = cover ? 14 + COVER_SIZE + 12 : 16, right = OVERLAY_WIDTH - 16;
     // The playlist needs a line, so then the rest moves a little.
     const bool from = !g_fromPlaylist.empty();
     const int top = from ? 6 : 10, artist = from ? 29 : 35, bar = from ? 68 : 62, times = bar + 10;
 
-    fill(dc, {0, 0, OVERLAY_WIDTH, OVERLAY_HEIGHT}, RGB(24, 24, 24));
+    fill(dc, {0, 0, OVERLAY_WIDTH, OVERLAY_HEIGHT}, BACKGROUND);
     SetBkMode(dc, TRANSPARENT);
     if (cover) {
         HDC picture = CreateCompatibleDC(dc);
@@ -1007,6 +1180,15 @@ void paintWindow(HWND window, int width, int height, void (*draw)(HDC)) {
 }
 
 // A window on top of everything. You can only click and type in a "usable" one.
+BYTE opacityByte(int percent) { return static_cast<BYTE>((255 * percent + 50) / 100); }
+
+// The parts of the menu; these are in the menu section.
+RECT blockArea(int block);
+void showBlock(int block);
+void hideBlock(int block);
+void refresh(int block);
+LRESULT blockMessage(int block, HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+
 HWND createTopWindow(HINSTANCE instance, const wchar_t* name, WNDPROC procedure, int width, int height,
                      bool usable = false) {
     WNDCLASSW windowClass = {};
@@ -1022,7 +1204,6 @@ HWND createTopWindow(HINSTANCE instance, const wchar_t* name, WNDPROC procedure,
     HWND window = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | (usable ? 0 : WS_EX_NOACTIVATE | WS_EX_TRANSPARENT),
         name, L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0, width, height, nullptr, nullptr, instance, nullptr);
-    if (window) SetLayeredWindowAttributes(window, 0, OPACITY, LWA_ALPHA);
     return window;
 }
 
@@ -1038,6 +1219,7 @@ void startReader() {
 void showOverlay(HWND spotify, UINT wait) {
     if (!g_settings.overlay || !g_wantSong || g_mixerOpen) return;
     g_waitForPlaying = false;
+    g_waitForTitle.clear();
     g_skipUntil = 0;
     if (wait > 0) {
         g_titleBefore[0] = 0;
@@ -1051,13 +1233,14 @@ void showOverlay(HWND spotify, UINT wait) {
     SetEvent(g_wantSong);
 }
 
-// After choosing a playlist: shows the overlay once its first song plays.
-void showChosenPlaylist(const RECT& screen) {
+// After choosing a playlist or a song: shows the overlay once it plays.
+void showChosen(const RECT& screen, const std::wstring& title) {
     HWND spotify = findSpotify();
     showOverlay(spotify, spotify ? 4000 : 20000); // opening Spotify takes longer
     if (!g_overlayActive) return;
     g_overlayScreen = screen;
     g_waitForPlaying = true;
+    g_waitForTitle = title;
 }
 
 void hideOverlay() {
@@ -1081,7 +1264,8 @@ void songArrived(const Song& song) {
         wchar_t title[512] = L"";
         HWND spotify = findSpotify();
         if (spotify) GetWindowTextW(spotify, title, ARRAYSIZE(title));
-        if (lstrcmpW(title, g_titleBefore) == 0 || (g_waitForPlaying && !hasSong(title))) return;
+        if (lstrcmpW(title, g_titleBefore) == 0 || (g_waitForPlaying && !hasSong(title)) ||
+            (!g_waitForTitle.empty() && !isSong(title, g_waitForTitle))) return;
     }
     if (g_skipUntil != 0) { // here it is, so from now on it stays the normal time
         g_skipUntil = 0;
@@ -1089,7 +1273,7 @@ void songArrived(const Song& song) {
     }
     newSong(song);
     // Doing this on every update also puts it back on top if a game moved above it.
-    showSpotify(g_overlayScreen.left + OVERLAY_MARGIN, g_overlayScreen.top + OVERLAY_MARGIN);
+    showSpotify();
 }
 
 // ---------- volume mixer: talking to Windows ----------
@@ -1348,9 +1532,9 @@ int mixerHeight() {
 
 void drawMixer(HDC dc) {
     static HFONT font = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                                    CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    const COLORREF white = RGB(255, 255, 255), accent = g_settings.accentColor, yellow = RGB(240, 190, 40);
-    fill(dc, {0, 0, MIXER_WIDTH, mixerHeight()}, RGB(24, 24, 24));
+                                    ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    const COLORREF white = RGB(255, 255, 255), accent = look().accentColor, yellow = RGB(240, 190, 40);
+    fill(dc, {0, 0, MIXER_WIDTH, mixerHeight()}, BACKGROUND);
     SetBkMode(dc, TRANSPARENT);
     if (g_mixerRows.empty()) {
         drawText(dc, font, white, L"No app has made sound yet", {0, 0, MIXER_WIDTH, mixerHeight()},
@@ -1380,12 +1564,7 @@ void drawMixer(HDC dc) {
 }
 
 LRESULT CALLBACK mixerProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_ERASEBKGND) return 1;
-    if (message == WM_PAINT) {
-        paintWindow(window, MIXER_WIDTH, mixerHeight(), drawMixer);
-        return 0;
-    }
-    return DefWindowProcW(window, message, wParam, lParam);
+    return blockMessage(BLOCK_VOLUME, window, message, wParam, lParam);
 }
 
 void createMixer(HINSTANCE instance) {
@@ -1593,44 +1772,54 @@ void assignKey(BYTE key, const std::wstring& path) {
     if (old != key) setAppKey(key, path);
 }
 
+void registerLetter(BYTE key) {
+    RegisterHotKey(g_window, LETTER_ID + key, MOD_NOREPEAT, key);
+    const UINT modifiers = hotkeyModifiers(g_holdBind); // you may still be holding those
+    if (modifiers != MOD_NOREPEAT) RegisterHotKey(g_window, LETTER_ID2 + key, modifiers, key);
+}
+
 // The letters are only ours while you hold the button, so typing stays normal.
 void startLetters() {
     g_letterUsed = false;
     if (g_lettersOn) return;
     g_lettersOn = true;
     for (BYTE key : letterKeys()) {
-        if (g_mixerOpen || g_appKeys.count(key)) RegisterHotKey(g_window, LETTER_ID + key, MOD_NOREPEAT, key);
+        if (g_mixerOpen || g_appKeys.count(key)) registerLetter(key);
     }
-    RegisterHotKey(g_window, LETTER_ID + VK_TAB, MOD_NOREPEAT, VK_TAB);
+    registerLetter(VK_TAB);
 }
 
 void stopLetters() {
     if (!g_lettersOn) return;
     g_lettersOn = false;
-    for (BYTE key : letterKeys()) UnregisterHotKey(g_window, LETTER_ID + key);
-    UnregisterHotKey(g_window, LETTER_ID + VK_TAB);
+    std::vector<BYTE> keys = letterKeys();
+    keys.push_back(VK_TAB);
+    for (BYTE key : keys) {
+        UnregisterHotKey(g_window, LETTER_ID + key);
+        UnregisterHotKey(g_window, LETTER_ID2 + key);
+    }
 }
 
 BOOL CALLBACK findInnerProgram(HWND child, LPARAM lParam) {
-    std::wstring path;
     DWORD processId = 0;
     GetWindowThreadProcessId(child, &processId);
-    path = programPath(processId);
+    const std::wstring path = programPath(processId);
     if (path.empty() || sameProgram(path, L"ApplicationFrameHost.exe")) return TRUE;
-    *reinterpret_cast<std::wstring*>(lParam) = path;
+    *reinterpret_cast<DWORD*>(lParam) = processId;
     return FALSE;
 }
 
-std::wstring windowProgram(HWND window) {
+DWORD windowProcess(HWND window) {
     DWORD processId = 0;
     GetWindowThreadProcessId(window, &processId);
-    std::wstring path = programPath(processId);
     // Apps from the Microsoft Store are inside a window of another program.
-    if (sameProgram(path, L"ApplicationFrameHost.exe")) {
-        EnumChildWindows(window, findInnerProgram, reinterpret_cast<LPARAM>(&path));
+    if (sameProgram(programPath(processId), L"ApplicationFrameHost.exe")) {
+        EnumChildWindows(window, findInnerProgram, reinterpret_cast<LPARAM>(&processId));
     }
-    return path;
+    return processId;
 }
+
+std::wstring windowProgram(HWND window) { return programPath(windowProcess(window)); }
 
 // Collects the windows you would also see in Alt+Tab, the last used one first.
 BOOL CALLBACK collectSwitchable(HWND window, LPARAM lParam) {
@@ -1757,6 +1946,8 @@ struct SwitchRequest {
     std::wstring path; // or else to this program,
                        // or if both are empty: to the window you had before
     HMONITOR monitor;  // the screen it should be on
+    std::wstring id;   // how to start it, if it's from the Microsoft Store
+    bool clicked;      // in the menu, so not with its keybind
 };
 
 // On its own thread, because other programs can be slow to react.
@@ -1775,13 +1966,14 @@ DWORD WINAPI switchThread(void* parameter) {
     } else {
         HWND window = request->window;
         bool minimize = false;
-        if (!window) { // you pressed its keybind
+        if (!window && !request->clicked) { // you pressed its keybind
             window = activeWindowOf(request->path, request->monitor);
             minimize = window && fillsScreen(window, request->monitor); // pressed again
         }
         if (!window) window = findProgramWindow(request->path, false);
         if (!window) {
-            ShellExecuteW(nullptr, L"open", currentPath(request->path).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            const std::wstring start = request->id.empty() ? currentPath(request->path) : L"shell:AppsFolder\\" + request->id;
+            ShellExecuteW(nullptr, L"open", start.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             for (int i = 0; i < 75 && !window; i++) { // give it 15 seconds to open
                 Sleep(200);
                 window = findProgramWindow(request->path, true);
@@ -1799,12 +1991,12 @@ DWORD WINAPI switchThread(void* parameter) {
     return 0;
 }
 
-void switchTo(HWND window, const std::wstring& path) {
+void switchTo(HWND window, const std::wstring& path, const std::wstring& id = L"", bool clicked = false) {
     if (g_switching.exchange(true)) return; // still busy with the last one
     POINT mouse = {};
     GetCursorPos(&mouse);
     // Look now, because you can move the mouse while a program is still opening.
-    auto* request = new SwitchRequest{window, path, MonitorFromPoint(mouse, MONITOR_DEFAULTTOPRIMARY)};
+    auto* request = new SwitchRequest{window, path, MonitorFromPoint(mouse, MONITOR_DEFAULTTOPRIMARY), id, clicked};
     HANDLE thread = CreateThread(nullptr, 0, switchThread, request, 0, nullptr);
     if (thread) {
         CloseHandle(thread);
@@ -1922,6 +2114,133 @@ std::vector<std::wstring> foldersFromWindows() {
     return folders;
 }
 
+// ---------- recent apps ----------
+
+// Once a second we look which app you're in, just like with the folders.
+
+constexpr size_t MAX_APPS = 30;
+
+struct UsedApp {
+    std::wstring path;
+    std::wstring id; // only for apps from the Microsoft Store, because you start those by their id
+};
+
+// The id of an app from the Microsoft Store, or an empty text for a normal program.
+std::wstring storeId(DWORD processId) {
+    static LONG (WINAPI* getId)(HANDLE, UINT32*, wchar_t*) = nullptr;
+    static bool ready = loadFunction(LoadLibraryW(L"kernel32.dll"), "GetApplicationUserModelId", getId);
+    HANDLE process = ready ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId) : nullptr;
+    if (!process) return L"";
+    wchar_t id[200] = L"";
+    UINT32 size = ARRAYSIZE(id);
+    const bool ok = getId(process, &size, id) == ERROR_SUCCESS;
+    CloseHandle(process);
+    return ok ? id : L"";
+}
+
+// Parts of Windows itself, like the Start menu, and CTools aren't apps you use.
+bool isUsefulApp(const std::wstring& path) {
+    return !path.empty() && path.find(L"\\SystemApps\\") == std::wstring::npos &&
+           !sameProgram(path, L"ApplicationFrameHost.exe") && !sameProgram(path, INSTALLED_EXE);
+}
+
+// Puts an app at the front. Returns false if it already was.
+bool rememberApp(std::vector<UsedApp>& apps, const UsedApp& app) {
+    if (!isUsefulApp(app.path)) return false;
+    if (!apps.empty() && apps[0].path == app.path && apps[0].id == app.id) return false;
+    apps.erase(std::remove_if(apps.begin(), apps.end(), [&](const UsedApp& old) { return sameProgram(old.path, app.path); }),
+               apps.end());
+    apps.insert(apps.begin(), app);
+    if (apps.size() > MAX_APPS) apps.resize(MAX_APPS);
+    return true;
+}
+
+// One line: path>id|path>id. A path can't contain those two characters.
+void saveApps(const std::vector<UsedApp>& apps) {
+    std::wstring line;
+    for (const UsedApp& app : apps) line += (line.empty() ? L"" : L"|") + app.path + (app.id.empty() ? L"" : L">" + app.id);
+    writeText(L"Apps", L"Recent", line);
+}
+
+std::vector<UsedApp> loadApps() {
+    std::vector<wchar_t> buffer(32000);
+    GetPrivateProfileStringW(L"Apps", L"Recent", L"", buffer.data(), static_cast<DWORD>(buffer.size()), SETTINGS_FILE);
+    std::vector<UsedApp> apps;
+    std::wstring line = buffer.data();
+    while (!line.empty() && apps.size() < MAX_APPS) {
+        const size_t end = line.find(L'|');
+        const std::wstring one = line.substr(0, end);
+        const size_t middle = one.find(L'>');
+        if (middle != 0 && !one.empty()) {
+            apps.push_back({one.substr(0, middle), middle == std::wstring::npos ? L"" : one.substr(middle + 1)});
+        }
+        line = end == std::wstring::npos ? L"" : line.substr(end + 1);
+    }
+    return apps;
+}
+
+// Windows writes "chrome.exe" as "puebzr.rkr" in its list: every letter moves 13 places.
+std::wstring moveLetters(std::wstring text) {
+    for (wchar_t& c : text) {
+        if (c >= L'a' && c <= L'z') c = L'a' + (c - L'a' + 13) % 26;
+        else if (c >= L'A' && c <= L'Z') c = L'A' + (c - L'A' + 13) % 26;
+    }
+    return text;
+}
+
+// The very first time, fill the list from Windows' own list of programs you started.
+std::vector<UsedApp> appsFromWindows() {
+    std::vector<UsedApp> apps;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist\\{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}\\Count",
+                      0, KEY_READ, &key) != ERROR_SUCCESS) return apps;
+    std::multimap<ULONGLONG, std::wstring> programs; // sorted by time
+    std::vector<wchar_t> name(1024);
+    std::vector<BYTE> data(1024);
+    for (DWORD i = 0; i < 5000; i++) {
+        DWORD length = static_cast<DWORD>(name.size()), size = static_cast<DWORD>(data.size()), type = 0;
+        const LSTATUS status = RegEnumValueW(key, i, name.data(), &length, nullptr, &type, data.data(), &size);
+        if (status == ERROR_NO_MORE_ITEMS) break;
+        if (status != ERROR_SUCCESS || type != REG_BINARY || size < 68) continue;
+        ULONGLONG time = 0;
+        memcpy(&time, data.data() + 60, sizeof(time)); // when you used it last
+        std::wstring path = moveLetters(name.data());
+        if (time == 0 || path.size() < 5 || lstrcmpiW(path.substr(path.size() - 4).c_str(), L".exe") != 0) continue;
+        if (path[0] == L'{') { // it starts with a code for a folder, like Program Files
+            const size_t end = path.find(L'}');
+            GUID folder = {};
+            wchar_t* start = nullptr;
+            if (end == std::wstring::npos || FAILED(CLSIDFromString(path.substr(0, end + 1).c_str(), &folder)) ||
+                FAILED(SHGetKnownFolderPath(folder, 0, nullptr, &start))) continue;
+            path = start + path.substr(end + 1);
+            CoTaskMemFree(start);
+        }
+        programs.insert({time, path});
+    }
+    RegCloseKey(key);
+    for (const auto& program : programs) { // oldest first, so the newest ends up in front
+        if (GetFileAttributesW(program.second.c_str()) != INVALID_FILE_ATTRIBUTES) rememberApp(apps, {program.second, L""});
+    }
+    return apps;
+}
+
+HICON loadAppIcon(const UsedApp& app) {
+    if (!app.id.empty()) {
+        PIDLIST_ABSOLUTE item = nullptr;
+        if (SUCCEEDED(SHParseDisplayName((L"shell:AppsFolder\\" + app.id).c_str(), nullptr, &item, 0, nullptr))) {
+            SHFILEINFOW info = {};
+            const bool ok = SHGetFileInfoW(reinterpret_cast<const wchar_t*>(item), 0, &info, sizeof(info),
+                                           SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON) != 0;
+            CoTaskMemFree(item);
+            if (ok && info.hIcon) return info.hIcon;
+        }
+    }
+    HICON icon = nullptr;
+    ExtractIconExW(app.path.c_str(), 0, &icon, nullptr, 1);
+    return icon;
+}
+
 // ---------- collecting what the menu shows ----------
 
 struct OpenWindow {
@@ -1931,9 +2250,16 @@ struct OpenWindow {
     HICON icon;
 };
 
+struct AppRow {
+    UsedApp app;
+    HICON icon;
+    bool open; // it has a window now
+};
+
 struct MenuData {
     std::vector<std::wstring> folders;
     std::vector<OpenWindow> windows;
+    std::vector<AppRow> apps;
 };
 
 HANDLE g_menuWork = nullptr; // "on" when the menu needs its lists
@@ -1947,7 +2273,13 @@ DWORD WINAPI menuThread(void*) {
         folders = foldersFromWindows();
         if (!folders.empty()) saveFolders(folders);
     }
-    std::map<std::wstring, HICON> icons;
+    std::vector<UsedApp> apps = loadApps();
+    if (apps.empty()) {
+        apps = appsFromWindows();
+        if (!apps.empty()) saveApps(apps);
+    }
+    std::map<std::wstring, HICON> icons, bigIcons;
+    HWND lastFront = nullptr;
     std::wstring lastTitle;
     HWND lastExplorer = nullptr;
 
@@ -1966,13 +2298,44 @@ DWORD WINAPI menuThread(void*) {
                 lastTitle = title;
             }
         }
-        if (!asked) continue;
+        if (front && front != lastFront) {
+            std::vector<HWND> usable;
+            collectSwitchable(front, reinterpret_cast<LPARAM>(&usable)); // not the taskbar and such
+            const DWORD processId = usable.empty() ? 0 : windowProcess(front);
+            const std::wstring path = usable.empty() ? L"" : programPath(processId);
+            if (isUsefulApp(path)) {
+                lastFront = front;
+                if (rememberApp(apps, {path, storeId(processId)})) saveApps(apps);
+            }
+        }
+        if (!asked) { // get the icons one by one, so the menu doesn't have to wait for them
+            for (const UsedApp& app : apps) {
+                if (bigIcons.count(app.path)) continue;
+                bigIcons[app.path] = loadAppIcon(app);
+                break;
+            }
+            continue;
+        }
 
         auto* data = new MenuData;
+        const std::vector<HWND> windows = switchableWindows();
+        std::vector<std::wstring> programs; // of each window
+        for (HWND window : windows) programs.push_back(windowProgram(window));
+        for (UsedApp app : apps) {
+            if (app.id.empty()) {
+                app.path = currentPath(app.path);
+                if (GetFileAttributesW(app.path.c_str()) == INVALID_FILE_ATTRIBUTES) continue; // removed
+            }
+            if (!bigIcons.count(app.path)) bigIcons[app.path] = loadAppIcon(app);
+            const bool open = std::any_of(programs.begin(), programs.end(),
+                                          [&](const std::wstring& path) { return sameProgram(path, app.path); });
+            data->apps.push_back({app, bigIcons[app.path], open});
+        }
         data->folders = folders;
-        for (HWND window : switchableWindows()) {
+        for (size_t i = 0; i < windows.size(); i++) {
             if (data->windows.size() == MAX_WINDOWS) break;
-            std::wstring path = windowProgram(window);
+            const HWND window = windows[i];
+            const std::wstring& path = programs[i];
             if (path.empty()) continue;
             if (!icons.count(path)) {
                 HICON icon = nullptr;
@@ -2178,10 +2541,11 @@ std::vector<QueuedSong> songsFromQueue(const std::string& answer, QueuedSong& cu
 const char* const REDIRECT = "http%3A%2F%2F127.0.0.1%3A8898%2Fcallback";
 constexpr unsigned short LOGIN_PORT = 8898;
 
-SRWLOCK g_spotifyLock = SRWLOCK_INIT; // protects the three below
+SRWLOCK g_spotifyLock = SRWLOCK_INIT; // protects the four below
 std::string g_clientId;
 std::string g_refreshToken;
 std::string g_playRequest; // the playlist you clicked
+QueuedSong g_skipRequest;  // the next song you clicked
 HANDLE g_queueWork = nullptr;
 std::atomic<bool> g_moreAllowed{true};   // false = you connected before CTools could show all playlists
 std::atomic<bool> g_justConnected{false}; // then get all playlists again, without waiting
@@ -2200,6 +2564,7 @@ struct QueueResult {
     int likesDone = 0;     // how many of your likes this includes
     bool toggled = false;  // your keybind has just changed it
     bool likeFailed = false;
+    bool skipFailed = false; // the song you clicked didn't start
 };
 
 struct LikeRequest {
@@ -2563,6 +2928,23 @@ HBITMAP downloadCover(const std::string& address) {
 
 // ---------- the thread that talks to Spotify ----------
 
+// Spotify can't jump to a song in the queue, so press "next" until it's there.
+bool skipTo(SpotifySession& session, const QueuedSong& song) {
+    std::string answer;
+    if (session.ask(L"GET", "/v1/me/player/queue", "", answer) != 200) return false;
+    QueuedSong current;
+    const std::vector<QueuedSong> songs = songsFromQueue(answer, current); // the menu can be a little behind
+    size_t place = 0;
+    while (place < songs.size() && (songs[place].title != song.title || songs[place].artist != song.artist)) place++;
+    if (place == songs.size()) return current.title == song.title && current.artist == song.artist;
+    for (size_t i = 0; i <= place; i++) {
+        if (i > 0) Sleep(300); // otherwise Spotify can miss one
+        const int status = session.ask(L"POST", "/v1/me/player/next", "", answer);
+        if (status < 200 || status >= 300) return false;
+    }
+    return true;
+}
+
 bool setLiked(SpotifySession& session, const std::string& uri, bool like) {
     std::string answer;
     int status = session.ask(like ? L"PUT" : L"DELETE", libraryPath("", uri), "", answer);
@@ -2608,6 +2990,7 @@ DWORD WINAPI queueThread(void*) {
     std::vector<std::string> covers; // the addresses of the covers we already sent
     std::vector<Playlist> library, shown = playlists, asked;
     ULONGLONG checkedAt = 0, libraryAt = 0;
+    bool skipFailed = false;
     while (true) {
         WaitForSingleObject(g_queueWork, INFINITE);
         ResetEvent(g_queueWork);
@@ -2617,6 +3000,8 @@ DWORD WINAPI queueThread(void*) {
         AcquireSRWLockExclusive(&g_spotifyLock);
         std::string play;
         play.swap(g_playRequest);
+        QueuedSong skip;
+        std::swap(skip, g_skipRequest);
         std::vector<LikeRequest> likes;
         likes.swap(g_likeRequests);
         const int likesDone = g_likesMade;
@@ -2631,6 +3016,11 @@ DWORD WINAPI queueThread(void*) {
         if (!play.empty()) {
             if (connected) startPlaylist(session, play);
             SetEvent(g_queueWork); // now get its songs
+            continue;
+        }
+        if (!skip.title.empty()) {
+            skipFailed = !connected || !skipTo(session, skip);
+            SetEvent(g_queueWork);
             continue;
         }
 
@@ -2659,6 +3049,8 @@ DWORD WINAPI queueThread(void*) {
         }
         result->likesDone = likesDone;
         result->likeFailed = likeFailed;
+        result->skipFailed = skipFailed;
+        skipFailed = false;
         bool ready = result->state == QueueState::Ready;
         // Also the cover of the next song, so that it's already there when you skip.
         std::vector<std::string> wanted = {result->current.cover};
@@ -2850,7 +3242,7 @@ DWORD WINAPI loginThread(void*) {
 
 // Everything (voidtools.com) keeps a list of all files on your PC and answers
 // immediately. We send it a question and it sends the results back. Without
-// Everything there is no search bar.
+// Everything, the search bar only does math.
 
 constexpr int SEARCH_BAR = 44;
 constexpr int SEARCH_ROW = 28;
@@ -2880,17 +3272,16 @@ HWND g_search = nullptr;
 HWND g_searchBox = nullptr;
 WNDPROC g_searchBoxProc = nullptr;
 bool g_searchOn = false;      // Everything is running
-bool g_everythingStarting = false; // we started it, so the search bar may still come
+bool g_everythingStarting = false; // we started it, so it may still come
 bool g_searchFocused = false; // you are typing in the search bar
 bool g_ctrlCombo = false;     // you used Ctrl for something like Ctrl+V
 HWND g_focusBefore = nullptr; // the window you were in before the menu
 std::vector<SearchResult> g_results;
 int g_resultRow = 0;
 DWORD g_queryId = 0;
+bool g_searchWaits = false;   // you typed something that isn't looked up yet
 std::wstring g_searchText;    // the text that the results belong to
 
-int mixerLeft();
-int menuTop();
 void closeMenu();
 void showSearch();
 
@@ -2926,8 +3317,309 @@ void checkEverything() {
     ShellExecuteW(nullptr, L"open", path.c_str(), L"-startup", nullptr, SW_SHOWNORMAL);
 }
 
+// ---------- math in the search bar ----------
+
+// One line above the files. Enter copies its text.
+struct Answer {
+    std::wstring text;
+    double number = 0;     // for "ans"
+    bool isColor = false;
+    COLORREF color = 0;
+};
+
+double g_lastAnswer = 0;   // the last one you copied
+
+// Reads something like "2 * (3 + 4)^2" from left to right.
+class Calculator {
+public:
+    bool calculated = false; // there was something to do, so it isn't just a number
+    bool otherBase = false;  // you typed a hexadecimal or binary number
+    bool comma = false;      // you write 3,5 instead of 3.5
+
+    explicit Calculator(const std::wstring& source) : text(source) {}
+
+    bool run(double& result) {
+        Value value;
+        if (!sum(value, 0)) return false;
+        skipSpaces();
+        result = value.number;
+        return at == text.size() && std::isfinite(result);
+    }
+
+private:
+    struct Value {
+        double number = 0;
+        bool percent = false; // 10% is 0.1, but "50 + 10%" is 55
+    };
+    std::wstring text;
+    size_t at = 0;
+
+    static bool isDigit(wchar_t c) { return c >= L'0' && c <= L'9'; }
+    static int digitOf(wchar_t c) {
+        return isDigit(c) ? c - L'0' : c >= L'a' && c <= L'f' ? c - L'a' + 10 : 99;
+    }
+    wchar_t peek(size_t further = 0) const { return at + further < text.size() ? text[at + further] : L'\0'; }
+    void skipSpaces() {
+        while (peek() == L' ') at++;
+    }
+    bool take(wchar_t c) {
+        skipSpaces();
+        if (peek() != c) return false;
+        at++;
+        return true;
+    }
+    bool takeWord(const wchar_t* word) {
+        skipSpaces();
+        const size_t length = lstrlenW(word);
+        if (text.compare(at, length, word) != 0 || (peek(length) >= L'a' && peek(length) <= L'z')) return false;
+        at += length;
+        return true;
+    }
+
+    bool sum(Value& left, int depth) {
+        if (depth > 40 || !product(left, depth)) return false;
+        while (true) {
+            int sign = take(L'+') ? 1 : take(L'-') ? -1 : 0;
+            if (sign == 0) return true;
+            Value right;
+            if (!product(right, depth)) return false;
+            left.number += sign * (right.percent ? left.number * right.number : right.number);
+            left.percent = false;
+            calculated = true;
+        }
+    }
+
+    bool product(Value& left, int depth) {
+        if (!signedValue(left, depth)) return false;
+        while (true) {
+            bool divide = false;
+            if (take(L'/') || take(L'\u00F7')) divide = true;
+            else if (!take(L'*') && !take(L'\u00D7') && !take(L'x') && !takeWord(L"of")) {
+                skipSpaces();
+                if (peek() != L'(') return true; // 2(3 + 4) is a product too
+            }
+            Value right;
+            if (!signedValue(right, depth)) return false;
+            left.number = divide ? left.number / right.number : left.number * right.number;
+            left.percent = false;
+            calculated = true;
+        }
+    }
+
+    bool signedValue(Value& value, int depth) {
+        if (depth > 40) return false;
+        if (take(L'-')) {
+            if (!signedValue(value, depth + 1)) return false;
+            value.number = -value.number;
+            return true;
+        }
+        return power(value, depth);
+    }
+
+    bool power(Value& value, int depth) {
+        if (!single(value, depth)) return false;
+        if (take(L'^')) {
+            Value exponent;
+            if (!signedValue(exponent, depth + 1)) return false; // 2^3^2 is 2^9
+            value.number = std::pow(value.number, exponent.number);
+            value.percent = false;
+            calculated = true;
+        }
+        return true;
+    }
+
+    bool single(Value& value, int depth) {
+        skipSpaces();
+        if (take(L'(')) {
+            if (!sum(value, depth + 1) || !take(L')')) return false;
+            value.percent = false;
+        } else if (takeWord(L"sqrt")) {
+            if (!single(value, depth + 1)) return false;
+            value.number = std::sqrt(value.number);
+            calculated = true;
+        } else if (takeWord(L"pi")) {
+            value.number = 3.14159265358979323846;
+        } else if (takeWord(L"ans")) {
+            value.number = g_lastAnswer;
+        } else if (!number(value.number)) {
+            return false;
+        }
+        if (take(L'%')) {
+            value.number /= 100;
+            value.percent = true;
+        }
+        return true;
+    }
+
+    bool number(double& result) {
+        const int base = peek() == L'0' && peek(1) == L'x' ? 16 : peek() == L'0' && peek(1) == L'b' ? 2 : 10;
+        if (base != 10 && digitOf(peek(2)) < base) {
+            result = 0;
+            for (at += 2; digitOf(peek()) < base; at++) result = result * base + digitOf(peek());
+            otherBase = true;
+            return true;
+        }
+        std::string digits;
+        bool point = false, any = false;
+        for (; isDigit(peek()) || peek() == L'.' || peek() == L','; at++) {
+            if (isDigit(peek())) {
+                digits += static_cast<char>(peek());
+                any = true;
+                continue;
+            }
+            if (point) return false; // 1.2.3 is a version, not a number
+            point = true;
+            if (peek() == L',') comma = true;
+            digits += '.';
+        }
+        result = std::strtod(digits.c_str(), nullptr);
+        return any;
+    }
+};
+
+bool isWhole(double number) { return number >= 0 && number <= 9007199254740992.0 && std::floor(number) == number; }
+
+std::wstring numberText(double number, bool comma) {
+    char text[64];
+    if (number == 0) number = 0; // not "-0"
+    std::snprintf(text, sizeof(text), std::fabs(number) < 1e15 && std::floor(number) == number ? "%.0f" : "%.12g", number);
+    std::wstring result = widen(text);
+    if (comma) std::replace(result.begin(), result.end(), L'.', L',');
+    return result;
+}
+
+std::wstring baseText(double number, unsigned base) {
+    unsigned long long rest = static_cast<unsigned long long>(number);
+    std::wstring digits;
+    do {
+        digits.insert(digits.begin(), L"0123456789ABCDEF"[rest % base]);
+        rest /= base;
+    } while (rest > 0);
+    return (base == 16 ? L"0x" : L"0b") + digits;
+}
+
+// 2024-12-28, 28/12/2024 and 28-12 (without spaces) are dates that you search for.
+bool looksLikeDate(const std::wstring& text) {
+    std::vector<int> parts = {0};
+    wchar_t separator = 0;
+    for (wchar_t c : text) {
+        if (c >= L'0' && c <= L'9') { parts.back()++; continue; }
+        if ((c != L'-' && c != L'/') || (separator && c != separator) || parts.back() == 0) return false;
+        separator = c;
+        parts.push_back(0);
+    }
+    if (parts.size() == 3) return (parts[0] == 4 || parts[2] == 4) && parts[1] <= 2;
+    return parts.size() == 2 && separator == L'-' && parts[0] == 4 && parts[1] == 2; // 2024-12
+}
+
+// #A413E1, #fff, rgb(164, 19, 225) or 164, 19, 225.
+bool readColorText(const std::wstring& text, COLORREF& color, bool& wasHex) {
+    wasHex = !text.empty() && text[0] == L'#';
+    if (wasHex) {
+        std::wstring digits;
+        for (wchar_t c : text.substr(1)) {
+            if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+            digits += c;
+            if (text.size() == 4) digits += c; // #fff is short for #ffffff
+        }
+        if (digits.size() != 6) return false;
+        const unsigned long value = std::wcstoul(digits.c_str(), nullptr, 16);
+        color = RGB(value >> 16 & 255, value >> 8 & 255, value & 255);
+        return true;
+    }
+    std::wstring inside = text;
+    if (inside.compare(0, 4, L"rgb(") == 0 && inside.back() == L')') inside = inside.substr(4, inside.size() - 5);
+    int values[3] = {}, count = 0, digits = 0;
+    for (wchar_t c : inside + L",") {
+        if (c == L' ') continue;
+        if (c == L',') {
+            if (digits == 0 || count == 3 || values[count] > 255) return false;
+            count++;
+            digits = 0;
+        } else {
+            if (c < L'0' || c > L'9' || count == 3 || ++digits > 3) return false;
+            values[count] = values[count] * 10 + (c - L'0');
+        }
+    }
+    if (count != 3) return false;
+    color = RGB(values[0], values[1], values[2]);
+    return true;
+}
+
+std::wstring colorCode(COLORREF color, bool rgb);
+
+// What you typed, worked out. Empty if it's just something to search for.
+std::vector<Answer> calculate(std::wstring text) {
+    for (wchar_t& c : text) {
+        if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
+    }
+    while (!text.empty() && (text.back() == L' ' || text.back() == L'=')) text.pop_back();
+    const size_t start = text.find_first_not_of(L" =");
+    if (start == std::wstring::npos || text.size() > 200) return {};
+    text = text.substr(start);
+
+    auto answer = [](const std::wstring& line, double number) {
+        Answer result;
+        result.text = line;
+        result.number = number;
+        return result;
+    };
+    COLORREF color = 0;
+    bool wasHex = false;
+    if (readColorText(text, color, wasHex)) {
+        Answer result = answer(colorCode(color, wasHex), 0);
+        result.isColor = true;
+        result.color = color;
+        return {result};
+    }
+    if (looksLikeDate(text)) return {};
+
+    unsigned target = 0; // "255 to hex"
+    const struct { const wchar_t* word; unsigned base; } bases[] = {
+        {L"hex", 16}, {L"bin", 2}, {L"binary", 2}, {L"dec", 10}, {L"decimal", 10}};
+    for (const auto& base : bases) {
+        for (const wchar_t* between : {L" to ", L" in ", L" as "}) {
+            const std::wstring end = std::wstring(between) + base.word;
+            if (target != 0 || text.size() <= end.size() ||
+                text.compare(text.size() - end.size(), end.size(), end) != 0) continue;
+            text.resize(text.size() - end.size());
+            target = base.base;
+        }
+    }
+
+    Calculator calculator(text);
+    double number = 0;
+    if (!calculator.run(number) || (!calculator.calculated && !calculator.otherBase && target == 0)) return {};
+    const std::wstring decimal = numberText(number, calculator.comma);
+    if (target == 16 || target == 2) {
+        if (!isWhole(number)) return {};
+        return {answer(baseText(number, target), number)};
+    }
+    std::vector<Answer> answers = {answer(decimal, number)};
+    if (calculator.otherBase && target == 0 && isWhole(number)) {
+        answers.push_back(answer(baseText(number, 16), number));
+        answers.push_back(answer(baseText(number, 2), number));
+    }
+    return answers;
+}
+
+std::vector<Answer> g_answers;
+
+void updateAnswers() {
+    wchar_t text[300] = L"";
+    GetWindowTextW(g_searchBox, text, ARRAYSIZE(text));
+    g_answers = calculate(text);
+}
+
+int searchRows() { return static_cast<int>(g_answers.size() + g_results.size()); }
+
+void showSearch();
+int searchBarTop();
+int resultsTop();
+int resultAt(int y);
+
 int searchHeight() {
-    int rows = static_cast<int>(g_results.size());
+    int rows = searchRows();
     if (rows == 0 && !g_searchText.empty()) rows = 1; // "Nothing found"
     return SEARCH_BAR + (rows > 0 ? rows * SEARCH_ROW + 8 : 0);
 }
@@ -2936,6 +3628,8 @@ void sendSearch() {
     wchar_t text[300] = L"";
     GetWindowTextW(g_searchBox, text, ARRAYSIZE(text));
     g_queryId++; // answers to older questions are ignored
+    updateAnswers();
+    g_resultRow = 0;
     HWND everything = everythingWindow();
     if (!text[0] || !everything) {
         g_results.clear();
@@ -2943,6 +3637,7 @@ void sendSearch() {
         showSearch();
         return;
     }
+    showSearch(); // the math doesn't have to wait for the files
     size_t textBytes = (lstrlenW(text) + 1) * sizeof(wchar_t);
     std::vector<BYTE> data(sizeof(EverythingQuery) + textBytes);
     EverythingQuery query = {static_cast<DWORD>(reinterpret_cast<UINT_PTR>(g_search)), g_queryId, 0, 0, 300,
@@ -3011,18 +3706,28 @@ void searchArrived(const COPYDATASTRUCT& message) {
 }
 
 void moveResult(int steps) {
-    int last = static_cast<int>(g_results.size()) - 1;
+    int last = searchRows() - 1;
     if (last < 0) return;
     g_resultRow += steps;
     if (g_resultRow < 0) g_resultRow = 0;
     if (g_resultRow > last) g_resultRow = last;
-    InvalidateRect(g_search, nullptr, FALSE);
+    refresh(BLOCK_SEARCH);
 }
 
 // Opens a result, or with Ctrl the folder it is in.
+bool copyText(const std::wstring& text);
+
 void openResult(bool showInFolder) {
-    if (g_resultRow < 0 || g_resultRow >= static_cast<int>(g_results.size())) return;
-    std::wstring path = g_results[g_resultRow].path;
+    if (g_resultRow < 0 || g_resultRow >= searchRows()) return;
+    const int answers = static_cast<int>(g_answers.size());
+    if (g_resultRow < answers) {
+        const Answer answer = g_answers[g_resultRow];
+        if (!copyText(answer.text)) return;
+        if (!answer.isColor) g_lastAnswer = answer.number;
+        closeMenu(); // you go back to where you were, so you can paste it right away
+        return;
+    }
+    std::wstring path = g_results[g_resultRow - answers].path;
     if (showInFolder) {
         ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
     } else {
@@ -3045,60 +3750,112 @@ void leaveSearch() {
     if (g_focusBefore) SetForegroundWindow(g_focusBefore);
 }
 
+HFONT searchFont() {
+    static HFONT font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                    ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    return font;
+}
+
+bool g_caretOn = true; // it blinks
+constexpr UINT_PTR CARET_TIMER = 2;
+
+// Windows doesn't draw text boxes in see-through windows. So the real one only does
+// the typing, and this shows what's in it.
+void drawTyped(HDC dc, int top) {
+    const RECT area = {18, top + 12, MIXER_WIDTH - 18, top + 33};
+    fill(dc, {10, top + 7, MIXER_WIDTH - 10, top + 37}, TEXT_BOX);
+    SetBkMode(dc, TRANSPARENT);
+    wchar_t buffer[300] = L"";
+    GetWindowTextW(g_searchBox, buffer, ARRAYSIZE(buffer));
+    std::wstring text = buffer;
+    if (text.empty()) {
+        drawText(dc, searchFont(), RGB(140, 140, 140), g_searchOn ? L"Search or calculate" : L"Calculate something",
+                 {area.left + 3, area.top, area.right, area.bottom}, DT_LEFT);
+    }
+    // A long text can be scrolled to the side.
+    const size_t hidden = (std::min)(static_cast<size_t>(SendMessageW(g_searchBox, EM_GETFIRSTVISIBLELINE, 0, 0)), text.size());
+    text = text.substr(hidden);
+    SelectObject(dc, searchFont());
+    auto xOf = [&](DWORD letter) { // where this letter starts
+        const size_t count = letter <= hidden ? 0 : (std::min)(static_cast<size_t>(letter) - hidden, text.size());
+        SIZE size = {};
+        GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(count), &size);
+        return (std::min)(static_cast<int>(area.left + size.cx), static_cast<int>(area.right));
+    };
+    DWORD from = 0, to = 0; // what you selected
+    SendMessageW(g_searchBox, EM_GETSEL, reinterpret_cast<WPARAM>(&from), reinterpret_cast<LPARAM>(&to));
+    if (g_searchFocused && from < to) fill(dc, {xOf(from), area.top, xOf(to), area.bottom}, RGB(50, 95, 165));
+    RECT place = area;
+    SetTextColor(dc, RGB(255, 255, 255));
+    if (!text.empty()) DrawTextW(dc, text.c_str(), -1, &place, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    if (g_searchFocused && g_caretOn && from == to) {
+        const int x = xOf(to);
+        fill(dc, {x, area.top + 1, x + 1, area.bottom - 1}, RGB(255, 255, 255));
+    }
+}
+
 void drawSearch(HDC dc) {
     static HFONT font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                                    CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                                    ANTIALIASED_QUALITY, 0, L"Segoe UI");
     const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160);
-    fill(dc, {0, 0, MIXER_WIDTH, searchHeight()}, RGB(24, 24, 24));
-    fill(dc, {10, 7, MIXER_WIDTH - 10, 37}, RGB(45, 45, 45));
+    fill(dc, {0, 0, MIXER_WIDTH, searchHeight()}, BACKGROUND);
+    drawTyped(dc, searchBarTop());
     SetBkMode(dc, TRANSPARENT);
-    int y = SEARCH_BAR;
+    int y = resultsTop();
+    int row = 0;
+    for (const Answer& answer : g_answers) {
+        if (row == g_resultRow) {
+            fill(dc, {6, y + 1, MIXER_WIDTH - 6, y + SEARCH_ROW - 1}, RGB(60, 60, 60));
+            drawText(dc, font, grey, L"Enter copies it", {MIXER_WIDTH - 130, y, MIXER_WIDTH - 14, y + SEARCH_ROW}, DT_RIGHT | DT_VCENTER);
+        }
+        int left = 16;
+        if (answer.isColor) {
+            fill(dc, {16, y + 6, 32, y + 22}, answer.color);
+            left = 42;
+        }
+        drawText(dc, font, white, (L"= " + answer.text).c_str(), {left, y, MIXER_WIDTH - 140, y + SEARCH_ROW}, DT_LEFT | DT_VCENTER);
+        row++;
+        y += SEARCH_ROW;
+    }
     if (g_results.empty()) {
-        if (!g_searchText.empty()) {
+        if (row == 0 && !g_searchText.empty()) {
             drawText(dc, font, grey, L"Nothing found", {16, y, MIXER_WIDTH - 16, y + SEARCH_ROW}, DT_LEFT | DT_VCENTER);
         }
         return;
     }
-    for (int i = 0; i < static_cast<int>(g_results.size()); i++, y += SEARCH_ROW) {
-        const std::wstring& path = g_results[i].path;
+    for (const SearchResult& result : g_results) {
+        const std::wstring& path = result.path;
         std::wstring name = fileName(path);
-        if (i == g_resultRow) fill(dc, {6, y + 1, MIXER_WIDTH - 6, y + SEARCH_ROW - 1}, RGB(60, 60, 60));
+        if (row == g_resultRow) fill(dc, {6, y + 1, MIXER_WIDTH - 6, y + SEARCH_ROW - 1}, RGB(60, 60, 60));
         drawText(dc, font, white, name.empty() ? path.c_str() : name.c_str(), {16, y, 210, y + SEARCH_ROW}, DT_LEFT | DT_VCENTER);
         drawText(dc, font, grey, path.c_str(), {220, y, MIXER_WIDTH - 14, y + SEARCH_ROW}, DT_LEFT | DT_VCENTER);
+        row++;
+        y += SEARCH_ROW;
     }
 }
 
-HFONT searchFont() {
-    static HFONT font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                                    CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    return font;
-}
 
 // The text box itself: a few keys do something special.
 LRESULT CALLBACK searchBoxProc(HWND box, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_SETFOCUS:
         g_searchFocused = true;
+        SetTimer(g_search, CARET_TIMER, 530, nullptr);
         break;
-    case WM_PAINT: { // grey text while it's empty
-        LRESULT result = CallWindowProcW(g_searchBoxProc, box, message, wParam, lParam);
-        if (GetWindowTextLengthW(box) == 0) {
-            HDC dc = GetDC(box);
-            RECT area = {};
-            GetClientRect(box, &area);
-            area.left += 3; // next to the cursor
-            SetBkMode(dc, TRANSPARENT);
-            HGDIOBJ oldFont = GetCurrentObject(dc, OBJ_FONT);
-            drawText(dc, searchFont(), RGB(140, 140, 140), L"Search everything on this PC", area, DT_LEFT);
-            SelectObject(dc, oldFont);
-            ReleaseDC(box, dc);
-        }
-        return result;
-    }
+    case WM_KILLFOCUS:
+        KillTimer(g_search, CARET_TIMER);
+        break;
     case WM_KEYDOWN: {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (ctrl && wParam != VK_CONTROL) g_ctrlCombo = true;
-        if (wParam == VK_RETURN) { openResult(ctrl); return 0; }
+        if (wParam == VK_RETURN) {
+            if (g_searchWaits) { // you pressed it right after typing
+                updateAnswers();
+                g_resultRow = 0;
+            }
+            openResult(ctrl);
+            return 0;
+        }
         if (wParam == VK_ESCAPE) { closeMenu(); return 0; }
         if (wParam == VK_DOWN)   { moveResult(1); return 0; }
         if (wParam == VK_UP)     { moveResult(-1); return 0; }
@@ -3109,47 +3866,54 @@ LRESULT CALLBACK searchBoxProc(HWND box, UINT message, WPARAM wParam, LPARAM lPa
         if (wParam == VK_RETURN || wParam == 10 || wParam == VK_ESCAPE || wParam == VK_TAB || wParam == 127) return 0;
         break;
     }
-    return CallWindowProcW(g_searchBoxProc, box, message, wParam, lParam);
+    const LRESULT result = CallWindowProcW(g_searchBoxProc, box, message, wParam, lParam);
+    const bool typed = message == WM_KEYDOWN || message == WM_CHAR || message == WM_SETTEXT || message == WM_PASTE;
+    const bool clicked = message >= WM_LBUTTONDOWN && message <= WM_LBUTTONDBLCLK;
+    if (typed || clicked || message == WM_SETFOCUS || (message == WM_MOUSEMOVE && (wParam & MK_LBUTTON))) {
+        g_caretOn = true;
+        refresh(BLOCK_SEARCH);
+    }
+    return result;
 }
 
 LRESULT CALLBACK searchProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (g_preview) return blockMessage(BLOCK_SEARCH, window, message, wParam, lParam);
+    const int y = static_cast<short>(HIWORD(lParam)); // for the mouse
     switch (message) {
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_PAINT:
-        paintWindow(window, MIXER_WIDTH, searchHeight(), drawSearch);
-        return 0;
-    case WM_CTLCOLOREDIT: { // the colors of the text box
-        static HBRUSH background = CreateSolidBrush(RGB(45, 45, 45));
-        SetTextColor(reinterpret_cast<HDC>(wParam), RGB(255, 255, 255));
-        SetBkColor(reinterpret_cast<HDC>(wParam), RGB(45, 45, 45));
-        return reinterpret_cast<LRESULT>(background);
-    }
     case WM_COMMAND:
         // Wait until you stop typing for a moment.
         if (HIWORD(wParam) == EN_CHANGE && g_mixerOpen) {
-            InvalidateRect(g_searchBox, nullptr, TRUE); // wipes the grey text
+            refresh(BLOCK_SEARCH);
+            g_searchWaits = true;
             SetTimer(window, SEARCH_TIMER, 50, nullptr);
         }
         return 0;
     case WM_TIMER:
+        if (wParam == CARET_TIMER) {
+            g_caretOn = !g_caretOn;
+            refresh(BLOCK_SEARCH);
+            return 0;
+        }
         KillTimer(window, SEARCH_TIMER);
+        g_searchWaits = false;
         if (g_mixerOpen) sendSearch();
         return 0;
     case WM_COPYDATA:
         searchArrived(*reinterpret_cast<COPYDATASTRUCT*>(lParam));
         return TRUE;
     case WM_MOUSEMOVE: {
-        int row = (static_cast<short>(HIWORD(lParam)) - SEARCH_BAR) / SEARCH_ROW;
-        if (static_cast<short>(HIWORD(lParam)) >= SEARCH_BAR && row != g_resultRow &&
-            row < static_cast<int>(g_results.size())) {
+        const int row = resultAt(y);
+        if (row >= 0 && row != g_resultRow) {
             g_resultRow = row;
-            InvalidateRect(window, nullptr, FALSE);
+            refresh(BLOCK_SEARCH);
         }
         return 0;
     }
     case WM_LBUTTONDOWN:
-        if (static_cast<short>(HIWORD(lParam)) >= SEARCH_BAR) openResult((wParam & MK_CONTROL) != 0);
+        if (resultAt(y) >= 0) {
+            g_resultRow = resultAt(y);
+            openResult((wParam & MK_CONTROL) != 0);
+        }
         else SetFocus(g_searchBox);
         return 0;
     case WM_ACTIVATE:
@@ -3161,7 +3925,7 @@ LRESULT CALLBACK searchProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         return 0;
     }
-    return DefWindowProcW(window, message, wParam, lParam);
+    return blockMessage(BLOCK_SEARCH, window, message, wParam, lParam);
 }
 
 void createSearch(HINSTANCE instance) {
@@ -3171,6 +3935,7 @@ void createSearch(HINSTANCE instance) {
                                   MIXER_WIDTH - 36, 20, g_search, nullptr, instance, nullptr);
     if (!g_searchBox) return;
     SendMessageW(g_searchBox, WM_SETFONT, reinterpret_cast<WPARAM>(searchFont()), TRUE);
+    SendMessageW(g_searchBox, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
     g_searchBoxProc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(g_searchBox, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(searchBoxProc)));
 }
@@ -3184,6 +3949,13 @@ constexpr int LISTS_WIDTH = 400;
 constexpr int SPOTIFY_WIDTH = OVERLAY_WIDTH;
 constexpr int PLAYLISTS_TOP = 242; // where the first playlist is
 constexpr int VISIBLE_PLAYLISTS = 8; // scroll to see more
+constexpr int QUEUE_TOP = 130;     // where the first of the next songs is
+constexpr int QUEUE_ROW = 24;
+constexpr int APP_COLUMNS = 5;
+constexpr int APP_ROWS = 6;
+constexpr int APP_SIZE = 48;       // an icon with the space around it
+constexpr int APPS_HEADING = 34;
+constexpr int APPS_WIDTH = APP_COLUMNS * APP_SIZE + 20;
 constexpr int LIST_ROW = 28;
 constexpr int LIST_HEADING = 30;
 constexpr int MENU_MARGIN = 20;
@@ -3195,6 +3967,8 @@ HWND g_lists = nullptr;
 HWND g_spotifyPanel = nullptr;
 std::vector<std::wstring> g_folderRows;
 std::vector<OpenWindow> g_windowRows;
+std::vector<AppRow> g_appRows;
+HWND g_apps = nullptr; // the window with their icons
 bool g_enterOn = false;
 bool g_spaceOn = false;
 int g_mousePanel = -1; // what the mouse is on, or -1
@@ -3209,7 +3983,6 @@ std::vector<Playlist> g_newPlaylists; // waits while you're choosing one
 bool g_newPlaylistsWait = false;
 int g_playlistScroll = 0; // which playlist is at the top
 bool g_spotifyShown = false;
-POINT g_spotifyPlace = {}; // its top left corner
 
 // The heart belongs to the song that Spotify's website told us about.
 bool heartVisible() {
@@ -3223,13 +3996,20 @@ bool heartAt(int x, int y) {
     return heartVisible() && x >= OVERLAY_WIDTH - 44 && x < OVERLAY_WIDTH - 6 && y >= 4 && y < 36;
 }
 
+int visibleApps();
+std::vector<QueuedSong> visibleQueue();
+int spotifyHeight();
+
 int rowsIn(int panel) {
     switch (panel) {
     case PANEL_VOLUME:  return static_cast<int>(g_mixerRows.size());
-    case PANEL_SEARCH:  return g_searchOn ? 1 : 0;
+    case PANEL_SEARCH:  return g_search ? 1 : 0;
     case PANEL_FOLDERS: return static_cast<int>(g_folderRows.size());
     case PANEL_WINDOWS: return static_cast<int>(g_windowRows.size());
     case PANEL_HEART:   return heartVisible() ? 1 : 0;
+    case PANEL_APPS:    return visibleApps();
+    case PANEL_QUEUE:   return g_spotifyShown && g_queueState == QueueState::Ready && spotifyHeight() > OVERLAY_HEIGHT
+                                   ? static_cast<int>(visibleQueue().size()) : 0;
     case PANEL_PLAYLISTS: return g_spotifyShown ? static_cast<int>(g_playlists.size()) : 0;
     }
     return 0;
@@ -3262,7 +4042,7 @@ void coverArrived(const Cover& cover) {
         DeleteObject(g_covers.front().picture);
         g_covers.erase(g_covers.begin());
     }
-    if (g_spotifyShown) InvalidateRect(g_spotifyPanel, nullptr, FALSE);
+    if (g_spotifyShown) refresh(BLOCK_SPOTIFY);
 }
 
 // The next 3 songs. Just after a skip, Spotify still says that the song you hear now
@@ -3289,17 +4069,17 @@ int listsHeight() {
 
 HFONT menuFont(bool bold) {
     static HFONT normal = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                                      CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                                      ANTIALIASED_QUALITY, 0, L"Segoe UI");
     static HFONT heavy = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                                     CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                                     ANTIALIASED_QUALITY, 0, L"Segoe UI");
     return bold ? heavy : normal;
 }
 
 void drawLists(HDC dc) {
-    const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160), accent = g_settings.accentColor;
+    const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160), accent = look().accentColor;
     const int right = LISTS_WIDTH - 14;
     const UINT leftAlign = DT_LEFT | DT_VCENTER, rightAlign = DT_RIGHT | DT_VCENTER;
-    fill(dc, {0, 0, LISTS_WIDTH, listsHeight()}, RGB(24, 24, 24));
+    fill(dc, {0, 0, LISTS_WIDTH, listsHeight()}, BACKGROUND);
     SetBkMode(dc, TRANSPARENT);
 
     for (int panel : {PANEL_FOLDERS, PANEL_WINDOWS}) {
@@ -3345,21 +4125,22 @@ void drawQueue(HDC dc) {
     if (g_queueState == QueueState::Failed) message = L"Spotify didn't answer";
     if (g_queueState == QueueState::Ready && queue.empty()) message = L"Nothing in the queue";
     if (message) {
-        drawText(dc, menuFont(false), grey, message, {16, 130, right, 154}, DT_LEFT | DT_VCENTER);
+        drawText(dc, menuFont(false), grey, message, {16, QUEUE_TOP, right, QUEUE_TOP + QUEUE_ROW}, DT_LEFT | DT_VCENTER);
         return;
     }
-    int y = 130;
+    int y = QUEUE_TOP, row = 0;
     for (const QueuedSong& song : queue) {
-        drawText(dc, menuFont(false), white, song.title.c_str(), {16, y, 206, y + 24}, DT_LEFT | DT_VCENTER);
-        drawText(dc, menuFont(false), grey, song.artist.c_str(), {216, y, right, y + 24}, DT_LEFT | DT_VCENTER);
-        y += 24;
+        if (g_panel == PANEL_QUEUE && g_row == row++) fill(dc, {6, y + 1, SPOTIFY_WIDTH - 6, y + QUEUE_ROW - 1}, RGB(60, 60, 60));
+        drawText(dc, menuFont(false), white, song.title.c_str(), {16, y, 206, y + QUEUE_ROW}, DT_LEFT | DT_VCENTER);
+        drawText(dc, menuFont(false), grey, song.artist.c_str(), {216, y, right, y + QUEUE_ROW}, DT_LEFT | DT_VCENTER);
+        y += QUEUE_ROW;
     }
 }
 
 void drawSpotifyPanel(HDC dc) {
-    const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160), accent = g_settings.accentColor;
+    const COLORREF white = RGB(255, 255, 255), grey = RGB(160, 160, 160), accent = look().accentColor;
     const int right = SPOTIFY_WIDTH - 16;
-    fill(dc, {0, 0, SPOTIFY_WIDTH, spotifyHeight()}, RGB(24, 24, 24));
+    fill(dc, {0, 0, SPOTIFY_WIDTH, spotifyHeight()}, BACKGROUND);
     SetBkMode(dc, TRANSPARENT);
     if (g_song.title[0]) drawSong(dc);
     else drawText(dc, menuFont(false), grey, L"Nothing is playing", {16, 10, right, 90}, DT_LEFT | DT_VCENTER);
@@ -3398,26 +4179,19 @@ void drawSpotifyPanel(HDC dc) {
 }
 
 LRESULT CALLBACK listsProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_ERASEBKGND) return 1;
-    if (message == WM_PAINT) {
-        paintWindow(window, LISTS_WIDTH, listsHeight(), drawLists);
-        return 0;
-    }
-    return DefWindowProcW(window, message, wParam, lParam);
+    return blockMessage(BLOCK_LISTS, window, message, wParam, lParam);
 }
 
 LRESULT CALLBACK spotifyProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_ERASEBKGND) return 1;
-    if (message == WM_PAINT) {
-        paintWindow(window, SPOTIFY_WIDTH, spotifyHeight(), drawSpotifyPanel);
-        return 0;
-    }
-    return DefWindowProcW(window, message, wParam, lParam);
+    return blockMessage(BLOCK_SPOTIFY, window, message, wParam, lParam);
 }
+
+LRESULT CALLBACK appsProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 
 void createMenu(HINSTANCE instance) {
     g_lists = createTopWindow(instance, L"CToolsLists", listsProc, LISTS_WIDTH, 100);
     g_spotifyPanel = createTopWindow(instance, L"CToolsSpotify", spotifyProc, SPOTIFY_WIDTH, 100);
+    g_apps = createTopWindow(instance, L"CToolsApps", appsProc, APPS_WIDTH, 100);
     g_playlists = loadPlaylists();
     g_menuWork = CreateEventW(nullptr, FALSE, FALSE, nullptr); // switches itself off
     g_queueWork = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -3431,21 +4205,410 @@ void createMenu(HINSTANCE instance) {
     }
 }
 
-int mixerLeft() { return (g_mixerMonitor.left + g_mixerMonitor.right - MIXER_WIDTH) / 2; }
-int menuTop()   { return g_mixerMonitor.top + 8; }
-int listsLeft() { return g_mixerMonitor.right - LISTS_WIDTH - MENU_MARGIN; }
+Place toPlace(const RECT& area, const RECT& screen) {
+    const int middle = (area.left + area.right) / 2 - screen.left, third = (screen.right - screen.left) / 3;
+    Place place;
+    place.own = true;
+    place.side = middle < third ? 0 : middle < 2 * third ? 1 : 2;
+    place.x = place.side == 0 ? area.left - screen.left
+            : place.side == 2 ? screen.right - area.right
+                              : area.left - (screen.left + screen.right - (area.right - area.left)) / 2;
+    place.low = (area.top + area.bottom) / 2 > (screen.top + screen.bottom) / 2;
+    place.y = place.low ? screen.bottom - area.bottom : area.top - screen.top;
+    return place;
+}
 
-// Shows a window of the menu, or adjusts it to its size.
-void showPanel(HWND window, int left, int top, int width, int height) {
-    SetWindowRgn(window, CreateRoundRectRgn(0, 0, width + 1, height + 1, 16, 16), FALSE);
-    SetWindowPos(window, HWND_TOPMOST, left, top, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(window, nullptr, FALSE);
+int workBottom() { // of the screen with the menu: above the taskbar
+    Screen screen;
+    const bool ok = readScreen(MonitorFromPoint({g_mixerMonitor.left, g_mixerMonitor.top}, MONITOR_DEFAULTTOPRIMARY), screen);
+    return ok ? screen.work.bottom : g_mixerMonitor.bottom;
+}
+
+// The apps are at the bottom left. Without enough space for all rows, there are fewer.
+int appRows() {
+    if (!g_mixerOpen) return 0;
+    // Normally they are below Spotify.
+    const int space = look().places[BLOCK_APPS].own
+                          ? g_mixerMonitor.bottom - g_mixerMonitor.top
+                          : workBottom() - g_mixerMonitor.top - PLAYLISTS_TOP - VISIBLE_PLAYLISTS * LIST_ROW - 32;
+    const int fit = (std::max)(0, (std::min)((space - APPS_HEADING - 10) / APP_SIZE, APP_ROWS));
+    return (std::min)(fit, (static_cast<int>(g_appRows.size()) + APP_COLUMNS - 1) / APP_COLUMNS);
+}
+
+int visibleApps() { return (std::min)(static_cast<int>(g_appRows.size()), appRows() * APP_COLUMNS); }
+
+HWND blockWindow(int block) {
+    const HWND windows[BLOCK_COUNT] = {g_mixer, g_search, g_lists, g_spotifyPanel, g_apps};
+    return windows[block];
+}
+
+SIZE blockSize(int block) {
+    switch (block) {
+    case BLOCK_VOLUME:  return {MIXER_WIDTH, mixerHeight()};
+    case BLOCK_SEARCH:  return {MIXER_WIDTH, SEARCH_BAR}; // without the results
+    case BLOCK_LISTS:   return {LISTS_WIDTH, listsHeight()};
+    case BLOCK_SPOTIFY: return {SPOTIFY_WIDTH, spotifyHeight()};
+    }
+    return {APPS_WIDTH, APPS_HEADING + appRows() * APP_SIZE + 10};
+}
+
+// Where a part of the menu is. The search results aren't included.
+RECT baseArea(int block) {
+    const RECT screen = block == BLOCK_SPOTIFY && !g_mixerOpen ? g_overlayScreen : g_mixerMonitor;
+    const SIZE size = blockSize(block);
+    const Place& place = look().places[block];
+    const int middle = (screen.left + screen.right - size.cx) / 2;
+    int left = middle, top = screen.top + 8;
+    if (place.own) {
+        left = place.side == 0 ? screen.left + place.x : place.side == 1 ? middle + place.x : screen.right - size.cx - place.x;
+        top = place.low ? screen.bottom - size.cy - place.y : screen.top + place.y;
+    } else if (block == BLOCK_SEARCH) { // next to the volumes
+        const RECT volumes = baseArea(BLOCK_VOLUME);
+        left = volumes.left;
+        top = volumes.bottom + 8;
+        if (top + size.cy > screen.bottom) top = volumes.top - 8 - size.cy;
+    } else if (block == BLOCK_LISTS) {
+        left = screen.right - size.cx - MENU_MARGIN;
+    } else if (block == BLOCK_SPOTIFY) {
+        left = screen.left + MENU_MARGIN;
+        if (!g_mixerOpen) top = screen.top + OVERLAY_MARGIN;
+    } else if (block == BLOCK_APPS) {
+        left = screen.left + MENU_MARGIN;
+        top = workBottom() - 8 - size.cy;
+    }
+    // Always completely on the screen, also if it's smaller than the last one.
+    left = (std::max)(static_cast<int>(screen.left), (std::min)(left, static_cast<int>(screen.right - size.cx)));
+    top = (std::max)(static_cast<int>(screen.top), (std::min)(top, static_cast<int>(screen.bottom - size.cy)));
+    return {left, top, left + size.cx, top + size.cy};
+}
+
+// Low on the screen, the results come above the search bar.
+bool resultsAbove() {
+    const RECT bar = baseArea(BLOCK_SEARCH);
+    return bar.bottom + (SEARCH_ROWS + 3) * SEARCH_ROW + 8 > g_mixerMonitor.bottom &&
+           bar.top - g_mixerMonitor.top > g_mixerMonitor.bottom - bar.bottom;
+}
+
+int searchBarTop() { return resultsAbove() ? searchHeight() - SEARCH_BAR : 0; }
+int resultsTop()   { return resultsAbove() ? 8 : SEARCH_BAR; }
+
+int resultAt(int y) { // or -1
+    const int row = y >= resultsTop() ? (y - resultsTop()) / SEARCH_ROW : -1;
+    return row < searchRows() ? row : -1;
+}
+
+RECT blockArea(int block) {
+    RECT area = baseArea(block);
+    if (block == BLOCK_SEARCH) {
+        if (resultsAbove()) area.top = area.bottom - searchHeight();
+        else area.bottom = area.top + searchHeight();
+    }
+    return area;
 }
 
 // Keeps the scroll position within the list.
 void scrollPlaylists(int first) {
     g_playlistScroll = (std::max)(0, (std::min)(first, static_cast<int>(g_playlists.size()) - VISIBLE_PLAYLISTS));
-    if (g_spotifyShown) InvalidateRect(g_spotifyPanel, nullptr, FALSE);
+    if (g_spotifyShown) refresh(BLOCK_SPOTIFY);
+}
+
+// ---------- which row is where ----------
+
+int queueAt(int y) { // like playlistAt, but for the next songs
+    const int row = y >= QUEUE_TOP ? (y - QUEUE_TOP) / QUEUE_ROW : -1;
+    return row < rowsIn(PANEL_QUEUE) ? row : -1;
+}
+
+int appAt(int x, int y) { // from the top left corner of the apps
+    x -= 10;
+    y -= APPS_HEADING;
+    if (x < 0 || y < 0 || x >= APP_COLUMNS * APP_SIZE) return -1;
+    const int row = y / APP_SIZE * APP_COLUMNS + x / APP_SIZE;
+    return row < visibleApps() ? row : -1;
+}
+
+void drawApps(HDC dc) {
+    fill(dc, {0, 0, APPS_WIDTH, blockSize(BLOCK_APPS).cy}, BACKGROUND);
+    SetBkMode(dc, TRANSPARENT);
+    std::wstring heading = L"Recent apps";
+    const int count = visibleApps();
+    if (g_panel == PANEL_APPS && g_row >= 0 && g_row < count) { // the name of the one you point at
+        heading = fileName(g_appRows[g_row].app.path);
+        heading = heading.substr(0, heading.rfind(L'.'));
+    }
+    drawText(dc, menuFont(true), look().accentColor, heading.c_str(), {14, 4, APPS_WIDTH - 14, APPS_HEADING - 2}, DT_LEFT | DT_VCENTER);
+    for (int i = 0; i < count; i++) {
+        const int x = 10 + i % APP_COLUMNS * APP_SIZE, y = APPS_HEADING + i / APP_COLUMNS * APP_SIZE;
+        const bool chosen = g_panel == PANEL_APPS && g_row == i;
+        if (g_appRows[i].open) fill(dc, {x + 2, y + 2, x + APP_SIZE - 2, y + APP_SIZE - 2}, look().accentColor); // the border
+        if (g_appRows[i].open || chosen) {
+            fill(dc, {x + 4, y + 4, x + APP_SIZE - 4, y + APP_SIZE - 4}, chosen ? RGB(60, 60, 60) : BACKGROUND);
+        }
+        HICON icon = g_appRows[i].icon ? g_appRows[i].icon : LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+        DrawIconEx(dc, x + 8, y + 8, icon, 32, 32, 0, nullptr, DI_NORMAL);
+    }
+}
+
+LRESULT CALLBACK appsProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    return blockMessage(BLOCK_APPS, window, message, wParam, lParam);
+}
+
+// ---------- drawing the parts of the menu ----------
+
+// Combines the three pictures from drawBlock. "text" and "background" are how solid
+// they are, from 0 to 255. Windows wants colors that are already multiplied by that.
+void mixPixels(DWORD* result, const DWORD* normal, const DWORD* black, const DWORD* white, size_t count, int text, int background) {
+    for (size_t i = 0; i < count; i++) {
+        int through = 0; // how much of the background you see here, from 0 to 3 * 255
+        for (int shift : {0, 8, 16}) {
+            through += (std::max)(0, static_cast<int>(white[i] >> shift & 255) - static_cast<int>(black[i] >> shift & 255));
+        }
+        through /= 3;
+        const int solid = (through * background + (255 - through) * text + 127) / 255;
+        DWORD pixel = static_cast<DWORD>(solid) << 24;
+        for (int shift : {0, 8, 16}) {
+            const int front = black[i] >> shift & 255, all = normal[i] >> shift & 255;
+            const int color = (front * text + (std::max)(0, all - front) * background + 127) / 255;
+            pixel |= static_cast<DWORD>((std::min)(color, solid)) << shift;
+        }
+        result[i] = pixel;
+    }
+}
+
+struct Block {
+    bool shown = false;
+    bool waiting = false; // it's going to be drawn soon
+    SIZE size = {};       // what was drawn last
+};
+Block g_blocks[BLOCK_COUNT];
+int g_mouseBlock = -1; // the one your mouse is on, while you can move them
+
+// Round corners, and a border around the one you can drag now.
+void drawEdge(DWORD* pixels, int width, int height, bool border) {
+    constexpr float RADIUS = 8;
+    const COLORREF accent = look().accentColor;
+    const float red = GetRValue(accent), green = GetGValue(accent), blue = GetBValue(accent);
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            const float dx = (std::min)(x, width - 1 - x) + 0.5f, dy = (std::min)(y, height - 1 - y) + 0.5f;
+            if (dx > RADIUS && dy > RADIUS) { // not near an edge
+                x = (std::max)(x, width - static_cast<int>(RADIUS) - 2);
+                continue;
+            }
+            float inside = (std::min)(dx, dy); // how far from the edge
+            if (dx < RADIUS && dy < RADIUS) inside = RADIUS - std::hypot(RADIUS - dx, RADIUS - dy);
+            DWORD& pixel = pixels[y * width + x];
+            auto mix = [&](float b, float g, float r, float a, float part) { // over what's there
+                const float values[] = {b, g, r, a};
+                DWORD result = 0;
+                for (int i = 0; i < 4; i++) {
+                    result |= static_cast<DWORD>((pixel >> (8 * i) & 255) * (1 - part) + values[i] * part + 0.5f) << (8 * i);
+                }
+                pixel = result;
+            };
+            if (border && inside < 2.5f) mix(blue, green, red, 255, (std::min)(1.0f, 2.5f - inside));
+            if (inside < 0.5f) mix(0, 0, 0, 0, (std::min)(1.0f, 0.5f - inside)); // outside the corner
+        }
+    }
+}
+
+void drawBlock(int block) {
+    static void (* const DRAW[BLOCK_COUNT])(HDC) = {drawMixer, drawSearch, drawLists, drawSpotifyPanel, drawApps};
+    const RECT area = blockArea(block);
+    SIZE size = {area.right - area.left, area.bottom - area.top};
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = size.cx;
+    info.bmiHeader.biHeight = -size.cy; // the first row is at the top
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* data = nullptr;
+    HDC memory = CreateCompatibleDC(nullptr);
+    HBITMAP picture = memory ? CreateDIBSection(memory, &info, DIB_RGB_COLORS, &data, nullptr, 0) : nullptr;
+    if (picture && data) {
+        auto* pixels = static_cast<DWORD*>(data);
+        const size_t count = static_cast<size_t>(size.cx) * size.cy;
+        HGDIOBJ oldPicture = SelectObject(memory, picture);
+        HGDIOBJ oldFont = GetCurrentObject(memory, OBJ_FONT);
+        auto draw = [&](int matte) {
+            g_matte = matte;
+            DRAW[block](memory);
+            GdiFlush(); // Windows may still be busy with it
+            g_matte = 0;
+            return std::vector<DWORD>(pixels, pixels + count);
+        };
+        const std::vector<DWORD> normal = draw(0), black = draw(1), white = draw(2);
+        // A little of the background always stays, because you can't click on nothing.
+        mixPixels(pixels, normal.data(), black.data(), white.data(), count, opacityByte(look().textOpacity),
+                  (std::max)(1, static_cast<int>(opacityByte(look().backgroundOpacity))));
+        drawEdge(pixels, size.cx, size.cy, g_preview && block == g_mouseBlock);
+        POINT start = {};
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        UpdateLayeredWindow(blockWindow(block), nullptr, nullptr, &size, memory, &start, 0, &blend, ULW_ALPHA);
+        SelectObject(memory, oldFont);
+        SelectObject(memory, oldPicture);
+    }
+    if (picture) DeleteObject(picture);
+    if (memory) DeleteDC(memory);
+    g_blocks[block].size = size;
+}
+
+// Draws it again soon. Asking for it ten times in a row still draws it once.
+void refresh(int block) {
+    if (!g_blocks[block].shown || g_blocks[block].waiting) return;
+    g_blocks[block].waiting = true;
+    if (!PostMessageW(g_window, WM_DRAW_BLOCK, block, 0)) g_blocks[block].waiting = false;
+}
+
+void refreshAll() {
+    for (int block = 0; block < BLOCK_COUNT; block++) refresh(block);
+}
+
+// Puts it at its place, without drawing it again if that isn't needed.
+void placeBlock(int block) {
+    const HWND window = blockWindow(block);
+    if (!window) return;
+    const RECT area = blockArea(block);
+    const int width = area.right - area.left, height = area.bottom - area.top;
+    Block& now = g_blocks[block];
+    if (!now.shown || now.size.cx != width || now.size.cy != height) drawBlock(block); // before you see it
+    now.shown = true;
+    // Around the settings it's a normal window behind them, otherwise above everything.
+    SetWindowPos(window, g_preview ? g_window : HWND_TOPMOST, area.left, area.top, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+void showBlock(int block) { // shows it, or adjusts it to its new contents
+    const bool wasShown = g_blocks[block].shown;
+    placeBlock(block);
+    if (wasShown) refresh(block);
+}
+
+void hideBlock(int block) {
+    g_blocks[block].shown = false;
+    if (blockWindow(block)) ShowWindow(blockWindow(block), SW_HIDE);
+}
+
+void showApps() {
+    if (visibleApps() > 0) showBlock(BLOCK_APPS);
+    else hideBlock(BLOCK_APPS);
+}
+
+// ---------- moving the parts of the menu ----------
+
+// While the settings are open, you can drag them around.
+
+int g_dragBlock = -1;
+POINT g_dragFrom = {}; // where you hold it, from its top left corner
+
+void placeSearchBox() { // the text box in the search bar
+    if (g_searchBox) SetWindowPos(g_searchBox, nullptr, 18, searchBarTop() + 12, MIXER_WIDTH - 36, 20, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void placeAll() {
+    for (int block = 0; block < BLOCK_COUNT; block++) {
+        if (g_blocks[block].shown && block != BLOCK_APPS) placeBlock(block);
+    }
+    if (g_mixerOpen && !g_appRows.empty()) showApps(); // there can be space for more rows now
+    placeSearchBox();
+}
+
+// The nearest of these places, if you're close to one.
+int snap(int value, const std::vector<int>& places) {
+    int best = value, distance = 11;
+    for (int place : places) {
+        if (std::abs(place - value) < distance) {
+            best = place;
+            distance = std::abs(place - value);
+        }
+    }
+    return best;
+}
+
+void dragTo(POINT mouse) {
+    const RECT screen = g_mixerMonitor;
+    const SIZE size = blockSize(g_dragBlock);
+    std::vector<int> lefts, tops;
+    for (int left : {screen.left + MENU_MARGIN, screen.right - MENU_MARGIN - size.cx, (screen.left + screen.right - size.cx) / 2}) lefts.push_back(left);
+    for (int top : {screen.top + 8, screen.bottom - 8 - size.cy, workBottom() - 8 - size.cy, (screen.top + screen.bottom - size.cy) / 2}) tops.push_back(top);
+    for (int other = 0; other < BLOCK_COUNT; other++) { // in line with the others, or right next to them
+        if (other == g_dragBlock || !g_blocks[other].shown) continue;
+        // The search bar moves along with the volumes, as long as you haven't moved it.
+        if (g_dragBlock == BLOCK_VOLUME && other == BLOCK_SEARCH && !g_chosen.places[other].own) continue;
+        const RECT area = baseArea(other);
+        for (int left : {area.left, area.right - size.cx, area.right + 8, area.left - 8 - size.cx}) lefts.push_back(left);
+        for (int top : {area.top, area.bottom - size.cy, area.bottom + 8, area.top - 8 - size.cy}) tops.push_back(top);
+    }
+    int left = snap(mouse.x - g_dragFrom.x, lefts), top = snap(mouse.y - g_dragFrom.y, tops);
+    left = (std::max)(static_cast<int>(screen.left), (std::min)(left, static_cast<int>(screen.right - size.cx)));
+    top = (std::max)(static_cast<int>(screen.top), (std::min)(top, static_cast<int>(screen.bottom - size.cy)));
+    g_chosen.places[g_dragBlock] = toPlace({left, top, left + size.cx, top + size.cy}, screen);
+    placeAll();
+}
+
+void findMouseBlock() { // which one gets the border
+    POINT mouse = {};
+    GetCursorPos(&mouse);
+    const HWND window = WindowFromPoint(mouse);
+    int block = g_dragBlock;
+    for (int i = 0; i < BLOCK_COUNT && block < 0; i++) {
+        if (window && window == blockWindow(i)) block = i;
+    }
+    if (block == g_mouseBlock) return;
+    const int before = g_mouseBlock;
+    g_mouseBlock = block;
+    if (before >= 0) refresh(before);
+    if (block >= 0) refresh(block);
+}
+
+// Normally clicks go through the menu, and the mouse hook gets them.
+void setClickThrough(bool on) {
+    for (HWND window : {g_mixer, g_lists, g_spotifyPanel, g_apps}) {
+        if (!window) continue;
+        const LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        SetWindowLongPtrW(window, GWL_EXSTYLE, on ? style | WS_EX_TRANSPARENT : style & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT));
+    }
+    if (g_searchBox) EnableWindow(g_searchBox, on); // so you can drag the search bar too
+}
+
+LRESULT blockMessage(int block, HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_PAINT) {
+        PAINTSTRUCT paint;
+        BeginPaint(window, &paint);
+        EndPaint(window, &paint);
+        drawBlock(block);
+        return 0;
+    }
+    if (g_preview) {
+        POINT mouse = {};
+        switch (message) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE; // the settings stay the active window
+        case WM_SETCURSOR:
+            SetCursor(LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_SIZEALL)));
+            return TRUE;
+        case WM_LBUTTONDOWN: {
+            GetCursorPos(&mouse);
+            const RECT area = baseArea(block);
+            g_dragBlock = block;
+            g_dragFrom = {mouse.x - area.left, mouse.y - area.top};
+            SetCapture(window);
+            return 0;
+        }
+        case WM_MOUSEMOVE:
+            GetCursorPos(&mouse);
+            if (g_dragBlock == block) dragTo(mouse);
+            return 0;
+        case WM_LBUTTONUP:
+            if (g_dragBlock == block) ReleaseCapture();
+            g_dragBlock = -1;
+            return 0;
+        case WM_CAPTURECHANGED:
+            g_dragBlock = -1;
+            return 0;
+        }
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
 }
 
 // Which playlist is at this height in the panel, or -1.
@@ -3455,7 +4618,7 @@ int playlistAt(int y) {
     return line >= 0 && line < VISIBLE_PLAYLISTS && row < rowsIn(PANEL_PLAYLISTS) ? row : -1;
 }
 
-void showSpotify(int left, int top) {
+void showSpotify() {
     if (!g_spotifyPanel) return;
     if (g_newPlaylistsWait && g_panel != PANEL_PLAYLISTS) {
         g_playlists = g_newPlaylists;
@@ -3463,17 +4626,15 @@ void showSpotify(int left, int top) {
         scrollPlaylists(g_playlistScroll);
     }
     if (!g_spotifyShown) g_playlistScroll = 0;
-    g_spotifyPlace = {left, top};
-    showPanel(g_spotifyPanel, left, top, SPOTIFY_WIDTH, spotifyHeight());
     g_spotifyShown = true;
+    showBlock(BLOCK_SPOTIFY);
 }
-
-void showSpotifyInMenu() { showSpotify(g_mixerMonitor.left + MENU_MARGIN, menuTop()); }
 
 void stopUnusedHook() {
     // Also until you let go: otherwise the program under the mouse gets half a click.
     bool needed = g_mixerOpen || g_picking || g_leftSwallowed || g_rightSwallowed || switchButtonWanted(); // are there keybinds with mouse buttons?
-    for (WORD keybind : g_mouseBinds) needed = needed || keybind != 0;
+    for (DWORD keybind : g_mouseBinds) needed = needed || keybind != 0;
+    for (DWORD keybind : g_keyCombos) needed = needed || hasHeldButton(keybind);
     if (!needed) stopMouseHook();
 }
 
@@ -3481,25 +4642,27 @@ void hideSpotify() {
     if (!g_spotifyShown) return;
     g_spotifyShown = false;
     g_panel = g_row = g_mousePanel = g_mouseRow = -1;
-    ShowWindow(g_spotifyPanel, SW_HIDE);
+    hideBlock(BLOCK_SPOTIFY);
     stopUnusedHook();
 }
 
 void showMixer() {
-    showPanel(g_mixer, mixerLeft(), menuTop(), MIXER_WIDTH, mixerHeight());
+    showBlock(BLOCK_VOLUME);
     g_mixerShown = true;
     showSearch();
 }
 
-void showSearch() { // right below the volumes
-    if (!g_mixerOpen || !g_searchOn || !g_search) return;
-    showPanel(g_search, mixerLeft(), menuTop() + mixerHeight() + 8, MIXER_WIDTH, searchHeight());
+void showSearch() {
+    if (!g_mixerOpen || !g_search) return;
+    showBlock(BLOCK_SEARCH);
+    placeSearchBox();
 }
 
 void redrawMenu() {
-    if (g_mixerShown) InvalidateRect(g_mixer, nullptr, FALSE);
-    if (g_lists) InvalidateRect(g_lists, nullptr, FALSE);
-    if (g_spotifyShown) InvalidateRect(g_spotifyPanel, nullptr, FALSE);
+    if (g_mixerShown) refresh(BLOCK_VOLUME);
+    if (g_lists) refresh(BLOCK_LISTS);
+    if (g_apps) refresh(BLOCK_APPS);
+    if (g_spotifyShown) refresh(BLOCK_SPOTIFY);
 }
 
 // Enter opens what you selected with Ctrl. It's only ours at that moment.
@@ -3529,12 +4692,14 @@ void selectRow(int panel, int row) {
     updateKeys();
 }
 
-void openMenu() {
+// "preview" = around the settings: you see everything, but can only move it.
+void openMenu(bool preview = false) {
     if (g_mixerOpen || !g_mixer || !g_mixerWork) return;
     hideOverlay(); // the menu shows the song itself
     g_mixerRows.clear();
     g_folderRows.clear();
     g_windowRows.clear();
+    g_appRows.clear();
     g_mixerShown = g_spotifyShown = false;
     g_panel = g_row = g_mousePanel = g_mouseRow = -1;
     g_ctrlSelected = false;
@@ -3550,22 +4715,30 @@ void openMenu() {
     g_mixerMonitor = freeScreen(
         g_mouseHidden ? MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY)
                       : MonitorFromPoint(cursor.ptScreenPos, MONITOR_DEFAULTTOPRIMARY));
+    if (preview) g_mixerMonitor = monitorArea(MonitorFromWindow(g_window, MONITOR_DEFAULTTOPRIMARY));
 
     g_focusBefore = GetForegroundWindow();
     g_searchFocused = false;
     g_results.clear();
+    g_answers.clear();
     g_searchText.clear();
     if (g_searchBox) SetWindowTextW(g_searchBox, L"");
-    checkEverything();
-
-    startMouseHook(); // to get the scroll wheel and clicks
+    if (preview) {
+        g_searchOn = everythingWindow() != nullptr;
+        g_everythingStarting = false;
+        g_preview = true;
+        setClickThrough(false);
+    } else {
+        checkEverything();
+        startMouseHook(); // to get the scroll wheel and clicks
+    }
     g_mixerOpen = true;
     g_song = Song();
     if (g_queueState != QueueState::Ready) g_queueState = QueueState::Loading;
     for (HANDLE work : {g_mixerWork, g_menuWork, g_queueWork, g_wantSong}) {
         if (work) SetEvent(work);
     }
-    if (!g_playlists.empty()) showSpotifyInMenu(); // also useful if nothing is playing yet
+    if (!g_playlists.empty()) showSpotify(); // also useful if nothing is playing yet
     SetTimer(g_window, MIXER_TIMER, 15, nullptr);
 }
 
@@ -3577,8 +4750,12 @@ void closeMenu() {
     leaveSearch();
     g_spotifyShown = false;
     if (g_wantSong) ResetEvent(g_wantSong);
-    for (HWND window : {g_mixer, g_search, g_lists, g_spotifyPanel}) {
-        if (window) ShowWindow(window, SW_HIDE);
+    for (int block = 0; block < BLOCK_COUNT; block++) hideBlock(block);
+    if (g_preview) {
+        if (g_dragBlock >= 0) ReleaseCapture();
+        g_dragBlock = g_mouseBlock = -1;
+        g_preview = false;
+        setClickThrough(true);
     }
 
     stopUnusedHook();
@@ -3622,29 +4799,31 @@ void updateHover() {
     if (g_mouseHidden) return;
     POINT mouse = {};
     GetCursorPos(&mouse);
-    int y = mouse.y - menuTop();
-    int panel = -1, row = -1;
-    bool inside = false;
-    auto within = [&](int left, int width, int height) {
-        return mouse.x >= left && mouse.x < left + width && y >= 0 && y < height;
+    int panel = -1, row = -1, x = 0, y = 0;
+    auto isOn = [&](int block) {
+        const RECT area = blockArea(block);
+        x = mouse.x - area.left; // from its top left corner
+        y = mouse.y - area.top;
+        return PtInRect(&area, mouse) != 0;
     };
 
-    if (g_mixerShown && within(mixerLeft(), MIXER_WIDTH, mixerHeight())) {
-        inside = true;
+    bool inside = true;
+    if (g_mixerShown && isOn(BLOCK_VOLUME)) {
         if (y >= MIXER_PADDING) { panel = PANEL_VOLUME; row = (y - MIXER_PADDING) / MIXER_ROW; }
-    } else if (g_mixerShown && g_searchOn) {
-        inside = within(mixerLeft(), MIXER_WIDTH, mixerHeight() + 8 + searchHeight());
-    }
-    if (!inside && within(listsLeft(), LISTS_WIDTH, listsHeight())) {
-        inside = true;
+    } else if (g_mixerShown && g_search && isOn(BLOCK_SEARCH)) {
+        // its window gets the mouse itself
+    } else if (isOn(BLOCK_LISTS)) {
         for (int list : {PANEL_FOLDERS, PANEL_WINDOWS}) {
             if (y >= listTop(list)) { panel = list; row = (y - listTop(list)) / LIST_ROW; }
         }
-    } else if (!inside && g_spotifyShown && within(g_spotifyPlace.x, SPOTIFY_WIDTH, spotifyHeight())) {
-        inside = true;
-        row = playlistAt(y);
-        if (row >= 0) panel = PANEL_PLAYLISTS;
-        else if (heartAt(mouse.x - g_spotifyPlace.x, y)) { panel = PANEL_HEART; row = 0; }
+    } else if (g_spotifyShown && isOn(BLOCK_SPOTIFY)) {
+        if ((row = playlistAt(y)) >= 0) panel = PANEL_PLAYLISTS;
+        else if ((row = queueAt(y)) >= 0) panel = PANEL_QUEUE;
+        else if (heartAt(x, y)) { panel = PANEL_HEART; row = 0; }
+    } else if (visibleApps() > 0 && isOn(BLOCK_APPS)) {
+        if ((row = appAt(x, y)) >= 0) panel = PANEL_APPS;
+    } else {
+        inside = false;
     }
     if (row >= rowsIn(panel)) panel = row = -1;
     if (inside) g_mixerUsedAt = GetTickCount64(); // stays open while you point at it
@@ -3664,14 +4843,16 @@ void overlayTick() {
     cursor.cbSize = sizeof(cursor);
     POINT mouse = {};
     GetCursorPos(&mouse);
-    int x = mouse.x - g_spotifyPlace.x, y = mouse.y - g_spotifyPlace.y, row = -1;
+    const RECT area = blockArea(BLOCK_SPOTIFY);
+    int x = mouse.x - area.left, y = mouse.y - area.top, row = -1;
     // If a game has hidden the mouse, your clicks are for the game.
     bool inside = GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING) &&
-                  x >= 0 && x < SPOTIFY_WIDTH && y >= 0 && y < spotifyHeight();
+                  PtInRect(&area, mouse);
     if (inside) SetTimer(g_window, OVERLAY_TIMER, OVERLAY_TIME, nullptr); // stays while you point at it
     int panel = -1;
     if (inside && heartAt(x, y)) { panel = PANEL_HEART; row = 0; }
     else if (inside && (row = playlistAt(y)) >= 0) panel = PANEL_PLAYLISTS;
+    else if (inside && (row = queueAt(y)) >= 0) panel = PANEL_QUEUE;
     if (row >= 0) startMouseHook(); // to get clicks and scrolling
     g_mousePanel = panel;
     g_ctrlSelected = false;
@@ -3685,7 +4866,12 @@ void menuTick() { // every 15 ms while the menu is open
     if (g_everythingStarting && everythingWindow()) {
         g_everythingStarting = false;
         g_searchOn = true;
-        if (g_mixerShown) showSearch();
+        refresh(BLOCK_SEARCH); // it says something else now
+        if (GetWindowTextLengthW(g_searchBox) > 0) SetTimer(g_search, SEARCH_TIMER, 50, nullptr);
+    }
+    if (g_preview) {
+        findMouseBlock();
+        return;
     }
     updateHover();
     checkCtrl();
@@ -3701,7 +4887,7 @@ void applyVolume(const MixerApp& app) {
     g_changesMade++;
     ReleaseSRWLockExclusive(&g_mixerLock);
     SetEvent(g_mixerWork);
-    InvalidateRect(g_mixer, nullptr, FALSE);
+    refresh(BLOCK_VOLUME);
 }
 
 void changeVolume(MixerApp& app, int steps) {
@@ -3723,7 +4909,7 @@ void toggleMute() {
 bool menuWheel(int delta) {
     if (!g_mixerOpen && (!g_spotifyShown || g_mousePanel != PANEL_PLAYLISTS)) return false;
     if (g_row < 0 || g_row >= rowsIn(g_panel)) return false;
-    if (g_panel == PANEL_HEART && !g_ctrlSelected) return false; // nothing to scroll there
+    if ((g_panel == PANEL_HEART || g_panel == PANEL_QUEUE) && !g_ctrlSelected) return false; // nothing to scroll there
     g_mixerUsedAt = GetTickCount64();
     g_wheelRest += delta;
     int steps = g_wheelRest / WHEEL_DELTA;
@@ -3790,7 +4976,7 @@ void removeKey(int row) {
         g_mousePanel = g_mouseRow = -1; // look again what the mouse is on
         g_ctrlSelected = false;
         selectRow(-1, -1);
-        showPanel(g_lists, listsLeft(), menuTop(), LISTS_WIDTH, listsHeight());
+        showBlock(BLOCK_LISTS);
     }
     redrawMenu();
 }
@@ -3823,7 +5009,7 @@ void toggleLike() {
     }
     ReleaseSRWLockExclusive(&g_spotifyLock);
     SetEvent(g_queueWork);
-    if (g_spotifyShown) InvalidateRect(g_spotifyPanel, nullptr, FALSE);
+    if (g_spotifyShown) refresh(BLOCK_SPOTIFY);
 }
 
 void openRow(int panel, int row) {
@@ -3839,8 +5025,20 @@ void openRow(int panel, int row) {
         SetEvent(g_queueWork);
         const RECT screen = g_mixerOpen ? g_mixerMonitor : g_overlayScreen;
         closeMenu();
-        showChosenPlaylist(screen); // so you see which song it starts with
+        showChosen(screen, L""); // so you see which song it starts with
         return;
+    } else if (panel == PANEL_QUEUE) {
+        const QueuedSong song = visibleQueue()[row];
+        AcquireSRWLockExclusive(&g_spotifyLock);
+        g_skipRequest = song;
+        ReleaseSRWLockExclusive(&g_spotifyLock);
+        SetEvent(g_queueWork);
+        const RECT screen = g_mixerOpen ? g_mixerMonitor : g_overlayScreen;
+        closeMenu();
+        showChosen(screen, song.title);
+        return;
+    } else if (panel == PANEL_APPS) {
+        switchTo(nullptr, g_appRows[row].app.path, g_appRows[row].app.id, true);
     } else if (panel == PANEL_HEART) {
         g_mixerUsedAt = GetTickCount64();
         toggleLike();
@@ -3900,7 +5098,7 @@ void mixerArrived(const MixerSnapshot& snapshot) {
         });
     }
     if (g_mixerRows.size() != before) showMixer();
-    else if (g_mixerShown) InvalidateRect(g_mixer, nullptr, FALSE);
+    else if (g_mixerShown) refresh(BLOCK_VOLUME);
 }
 
 void listsArrived(const MenuData& data) {
@@ -3919,7 +5117,9 @@ void listsArrived(const MenuData& data) {
         std::wstring name = fileName(entry.second);
         g_windowRows.push_back({nullptr, entry.second, name.substr(0, name.rfind(L'.')) + L" (closed)", nullptr});
     }
-    showPanel(g_lists, listsLeft(), menuTop(), LISTS_WIDTH, listsHeight());
+    showBlock(BLOCK_LISTS);
+    g_appRows = data.apps;
+    showApps();
 }
 
 void newSong(const Song& song) {
@@ -3928,7 +5128,7 @@ void newSong(const Song& song) {
         SetEvent(g_queueWork);
     }
     g_song = song;
-    if (g_mixerOpen) showSpotifyInMenu();
+    if (g_mixerOpen) showSpotify();
 }
 
 void queueArrived(const QueueResult& result) {
@@ -3939,6 +5139,7 @@ void queueArrived(const QueueResult& result) {
     else if (result.current.uri != g_queueCurrent.uri) g_liked = -1;
     g_queueCurrent = result.current;
     if (result.likeFailed) notify(L"Spotify", L"That like didn't work. Try again.");
+    else if (result.skipFailed) notify(L"Spotify", L"It couldn't go to that song. Try again.");
     else if (result.toggled && !g_spotifyShown) {
         notify(result.liked == 1 ? L"Added to your Liked Songs" : L"Removed from your Liked Songs", result.current.title);
     }
@@ -3949,7 +5150,7 @@ void queueArrived(const QueueResult& result) {
         g_queueTries++;
         SetTimer(g_window, QUEUE_TIMER, 1000, nullptr);
     }
-    if (g_spotifyShown) showSpotify(g_spotifyPlace.x, g_spotifyPlace.y); // it can have another size now
+    if (g_spotifyShown) showSpotify(); // it can have another size now
 }
 
 void playlistsArrived(const std::vector<Playlist>& playlists) {
@@ -3962,7 +5163,7 @@ void playlistsArrived(const std::vector<Playlist>& playlists) {
     g_newPlaylistsWait = false;
     g_playlists = playlists;
     scrollPlaylists(g_playlistScroll);
-    if (g_spotifyShown) showSpotify(g_spotifyPlace.x, g_spotifyPlace.y);
+    if (g_spotifyShown) showSpotify();
 }
 
 // ---------- opening Spotify first ----------
@@ -4301,31 +5502,53 @@ void showTrayMenu() {
 
 // ---------- the box where you press a keybind ----------
 
-void showKeybind(HWND box, WORD keybind) {
-    wchar_t text[100] = L"";
-    BYTE key = LOBYTE(keybind);
-    BYTE flags = HIBYTE(keybind);
-
-    if (key != 0) {
-        if (flags & HOTKEYF_CONTROL) lstrcatW(text, L"Ctrl + ");
-        if (flags & HOTKEYF_SHIFT)   lstrcatW(text, L"Shift + ");
-        if (flags & HOTKEYF_ALT)     lstrcatW(text, L"Alt + ");
-
-        wchar_t name[50] = L"";
-        if (key == VK_MBUTTON)       lstrcpynW(name, L"Middle mouse button", 50);
-        else if (key == VK_XBUTTON1) lstrcpynW(name, L"Mouse side button 1", 50);
-        else if (key == VK_XBUTTON2) lstrcpynW(name, L"Mouse side button 2", 50);
-        else {
-            LONG scanCode = static_cast<LONG>(MapVirtualKeyW(key, MAPVK_VK_TO_VSC)) << 16;
-            if (flags & HOTKEYF_EXT) scanCode |= 1 << 24; // e.g. arrows, not the numpad
-            if (GetKeyNameTextW(scanCode, name, 50) == 0) wsprintfW(name, L"Key %d", key);
-        }
-        lstrcatW(text, name);
-    }
-    SetWindowTextW(box, key != 0 ? text : L"Not set");
+std::wstring keyName(BYTE key, bool extended) {
+    if (key == VK_MBUTTON)  return L"Middle mouse button";
+    if (key == VK_XBUTTON1) return L"Mouse side button 1";
+    if (key == VK_XBUTTON2) return L"Mouse side button 2";
+    LONG scanCode = static_cast<LONG>(MapVirtualKeyW(key, MAPVK_VK_TO_VSC)) << 16;
+    if (extended) scanCode |= 1 << 24; // e.g. arrows, not the numpad
+    wchar_t name[50] = L"";
+    if (GetKeyNameTextW(scanCode, name, 50) == 0) wsprintfW(name, L"Key %d", key);
+    return name;
 }
 
-void chooseKeybind(HWND box, WORD keybind) {
+void showKeybind(HWND box, DWORD keybind) {
+    const BYTE key = LOBYTE(keybind), flags = HIBYTE(keybind);
+    std::wstring text;
+    if (flags & HOTKEYF_CONTROL) text += L"Ctrl + ";
+    if (flags & HOTKEYF_SHIFT)   text += L"Shift + ";
+    if (flags & HOTKEYF_ALT)     text += L"Alt + ";
+    for (BYTE other : {LOBYTE(HIWORD(keybind)), HIBYTE(HIWORD(keybind))}) {
+        if (other != 0) text += keyName(other, other >= VK_PRIOR && other <= VK_DELETE) + L" + ";
+    }
+    text += keyName(key, (flags & HOTKEYF_EXT) != 0);
+    // Two mouse buttons don't fit in the box with their full names.
+    if (isCombination(keybind)) {
+        for (const wchar_t* part : {L"Mouse side", L"Middle mouse"}) {
+            size_t place = 0;
+            while ((place = text.find(part, place)) != std::wstring::npos) {
+                if (part[1] == L'o') text.replace(place, 10, L"Side");
+                else text.replace(place, 12, L"Middle");
+            }
+        }
+    }
+    SetWindowTextW(box, key != 0 ? text.c_str() : L"Not set");
+}
+
+// The keybind you make by pressing this key now, with everything you're holding.
+DWORD pressedKeybind(BYTE key, BYTE extra) {
+    BYTE others[2] = {};
+    int count = 0;
+    for (int other = VK_MBUTTON; other < 0xE5 && count < 2; other++) {
+        const bool modifier = (other >= VK_SHIFT && other <= VK_MENU) || (other >= VK_LSHIFT && other <= VK_RMENU) ||
+                              other == VK_LWIN || other == VK_RWIN;
+        if (!modifier && other != key && (GetAsyncKeyState(other) & 0x8000)) others[count++] = static_cast<BYTE>(other);
+    }
+    return MAKELONG(MAKEWORD(key, heldModifiers() | extra), MAKEWORD(others[0], others[1]));
+}
+
+void chooseKeybind(HWND box, DWORD keybind) {
     for (Action& action : g_actions) {
         if (action.keyBox == box) action.chosen = keybind;
     }
@@ -4343,22 +5566,19 @@ LRESULT CALLBACK keyBoxProc(HWND box, UINT message, WPARAM wParam, LPARAM lParam
         BYTE key = static_cast<BYTE>(wParam);
         if (key == VK_CONTROL || key == VK_SHIFT || key == VK_MENU ||
             key == VK_LWIN || key == VK_RWIN) return 0; // wait for the real key
-
-        BYTE flags = heldModifiers();
-        if (lParam & (1 << 24)) flags |= HOTKEYF_EXT;
-        chooseKeybind(box, MAKEWORD(key, flags));
+        if (lParam & (1 << 30)) return 0; // you're still holding it
+        chooseKeybind(box, pressedKeybind(key, lParam & (1 << 24) ? HOTKEYF_EXT : 0));
         return 0;
     }
 
     case WM_MBUTTONDOWN:
         SetFocus(box);
-        chooseKeybind(box, MAKEWORD(VK_MBUTTON, heldModifiers()));
+        chooseKeybind(box, pressedKeybind(VK_MBUTTON, 0));
         return 0;
 
     case WM_XBUTTONDOWN:
         SetFocus(box);
-        chooseKeybind(box, MAKEWORD(HIWORD(wParam) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2,
-                                    heldModifiers()));
+        chooseKeybind(box, pressedKeybind(HIWORD(wParam) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2, 0));
         return TRUE;
 
     case WM_LBUTTONDOWN:
@@ -4420,7 +5640,7 @@ std::wstring colorCode(COLORREF color, bool rgb) {
 }
 
 void drawPicker(HDC dc) {
-    fill(dc, {0, 0, PICK_WIDTH, PICK_HEIGHT}, RGB(24, 24, 24));
+    fill(dc, {0, 0, PICK_WIDTH, PICK_HEIGHT}, BACKGROUND);
     SetBkMode(dc, TRANSPARENT);
     const int size = PICK_PIXELS * PICK_ZOOM, middle = PICK_MARGIN + PICK_PIXELS / 2 * PICK_ZOOM;
     SetStretchBltMode(dc, COLORONCOLOR);
@@ -4449,6 +5669,7 @@ LRESULT CALLBACK pickerProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 void createPicker(HINSTANCE instance) {
     RealPixels real; // the window keeps this
     g_picker = createTopWindow(instance, L"CToolsPicker", pickerProc, PICK_WIDTH, PICK_HEIGHT);
+    if (g_picker) SetLayeredWindowAttributes(g_picker, 0, opacityByte(98), LWA_ALPHA);
 }
 
 void closePicker() {
@@ -4710,12 +5931,13 @@ constexpr COLORREF BUTTON_COLOR = RGB(58, 58, 58);
 constexpr int PAGE_ALWAYS = -1; // on every page
 constexpr int PAGE_SPOTIFY = 0;
 constexpr int PAGE_MENU = 1;
-constexpr int PAGE_SCREENSHOTS = 2;
-constexpr int PAGE_TOOLS = 3;
-constexpr int PAGE_GENERAL = 4;
-constexpr int PAGE_COUNT = 5;
+constexpr int PAGE_LAYOUT = 2;
+constexpr int PAGE_SCREENSHOTS = 3;
+constexpr int PAGE_TOOLS = 4;
+constexpr int PAGE_GENERAL = 5;
+constexpr int PAGE_COUNT = 6;
 
-enum class Look { Label, Hint, Field, Toggle, Button, MainButton, Choice, Tab };
+enum class Look { Label, Hint, Field, Toggle, Button, MainButton, Choice, Tab, Slider };
 
 struct Control {
     HWND window;
@@ -4731,7 +5953,16 @@ HWND g_startupCheck, g_updatesCheck, g_spotifyCheck, g_overlayCheck, g_overlayMo
 HWND g_hexChoice, g_rgbChoice;
 HWND g_folderBox;
 HWND g_colorExample;
-COLORREF g_chosenColor = 0; // what the settings window shows, not saved yet
+HWND g_windowsColorCheck, g_textSlider, g_backgroundSlider;
+WNDPROC g_buttonProc = nullptr;
+
+int& sliderValue(HWND slider) { return slider == g_textSlider ? g_chosen.textOpacity : g_chosen.backgroundOpacity; }
+int sliderLowest(HWND slider) { return slider == g_textSlider ? MIN_TEXT : 0; }
+
+// The line of the slider, inside its control.
+int sliderLeft(const RECT& area)  { return area.left + 10; }
+int sliderRight(const RECT& area) { return area.right - 60; } // the percentage is next to it
+
 HWND g_clientBox;
 HWND g_spotifyText, g_everythingText, g_everythingButton, g_recheckButton;
 
@@ -4769,6 +6000,45 @@ void showPage(int page) {
 }
 
 // Switches off what does nothing with your other choices.
+void chooseOpacity(HWND slider, int percent) {
+    percent = (std::max)(sliderLowest(slider), (std::min)(percent, 100));
+    if (percent == sliderValue(slider)) return;
+    sliderValue(slider) = percent;
+    InvalidateRect(slider, nullptr, FALSE);
+    refreshAll(); // you see it around the settings right away
+}
+
+LRESULT CALLBACK sliderProc(HWND slider, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_GETDLGCODE:
+        return DLGC_WANTARROWS;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        SetFocus(slider);
+        SetCapture(slider); // also follow the mouse outside of it
+        [[fallthrough]];
+    case WM_MOUSEMOVE:
+        if (GetCapture() == slider) {
+            RECT area = {};
+            GetClientRect(slider, &area);
+            const int left = sliderLeft(area), width = sliderRight(area) - left;
+            if (width > 0) {
+                const int lowest = sliderLowest(slider);
+                chooseOpacity(slider, lowest + ((static_cast<short>(LOWORD(lParam)) - left) * (100 - lowest) + width / 2) / width);
+            }
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (GetCapture() == slider) ReleaseCapture();
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_LEFT || wParam == VK_DOWN) { chooseOpacity(slider, sliderValue(slider) - 5); return 0; }
+        if (wParam == VK_RIGHT || wParam == VK_UP)  { chooseOpacity(slider, sliderValue(slider) + 5); return 0; }
+        break;
+    }
+    return CallWindowProcW(g_buttonProc, slider, message, wParam, lParam);
+}
+
 void enableChoices() {
     EnableWindow(g_overlayMoreCheck, isChecked(g_overlayCheck));
     InvalidateRect(g_overlayMoreCheck, nullptr, FALSE);
@@ -4848,7 +6118,7 @@ void drawControl(const DRAWITEMSTRUCT& item) {
     const bool disabled = (item.itemState & ODS_DISABLED) != 0;
     const bool pressed = (item.itemState & ODS_SELECTED) != 0;
     const bool focus = (item.itemState & ODS_FOCUS) != 0;
-    const COLORREF accent = g_chosenColor;
+    const COLORREF accent = g_chosen.accentColor;
     wchar_t text[100] = L"";
     GetWindowTextW(item.hwndItem, text, ARRAYSIZE(text));
     SetBkMode(item.hDC, TRANSPARENT);
@@ -4866,6 +6136,18 @@ void drawControl(const DRAWITEMSTRUCT& item) {
         fillRound(item.hDC, pill, 11, disabled ? RGB(45, 45, 45) : control->on ? accent : RGB(85, 85, 85));
         const int knob = control->on ? pill.right - 19 : pill.left + 3;
         fillRound(item.hDC, {knob, top + 3, knob + 16, top + 19}, 8, disabled ? RGB(90, 90, 90) : RGB(255, 255, 255));
+        return;
+    }
+    if (control->look == Look::Slider) {
+        const int left = sliderLeft(area), right = sliderRight(area), middle = (area.top + area.bottom) / 2;
+        const int value = sliderValue(item.hwndItem), lowest = sliderLowest(item.hwndItem);
+        const int knob = left + (right - left) * (value - lowest) / (100 - lowest);
+        fillRound(item.hDC, {left - 3, middle - 3, right + 3, middle + 3}, 3, RGB(85, 85, 85));
+        fillRound(item.hDC, {left - 3, middle - 3, knob + 3, middle + 3}, 3, accent);
+        if (focus) fillRound(item.hDC, {knob - 10, middle - 10, knob + 10, middle + 10}, 10, accent);
+        fillRound(item.hDC, {knob - 8, middle - 8, knob + 8, middle + 8}, 8, RGB(255, 255, 255));
+        drawText(item.hDC, settingsFont(15, false), RGB(255, 255, 255), (std::to_wstring(value) + L"%").c_str(),
+                 {right + 12, area.top, area.right, area.bottom}, DT_RIGHT | DT_VCENTER);
         return;
     }
     if (control->look == Look::Tab) {
@@ -4891,7 +6173,7 @@ LRESULT colorControl(HDC dc, HWND window, bool edit) {
     static HBRUSH dark = CreateSolidBrush(DARK), field = CreateSolidBrush(FIELD_COLOR);
     const Control* control = findControl(window);
     COLORREF color = RGB(255, 255, 255);
-    if (window == g_colorExample) color = g_chosenColor;
+    if (window == g_colorExample) color = g_chosen.accentColor;
     else if (control && control->look == Look::Hint) color = RGB(160, 160, 160);
     SetTextColor(dc, color);
     SetBkColor(dc, edit ? FIELD_COLOR : DARK);
@@ -4923,11 +6205,32 @@ void showSpotifyStatus() {
 void showEverythingStatus() {
     const bool running = everythingWindow() != nullptr;
     const bool found = running || !everythingPath().empty();
-    SetWindowTextW(g_everythingText, running ? L"On. It uses Everything, which is running."
+    SetWindowTextW(g_everythingText, running ? L"On. It finds files with Everything, and it does math."
                                    : found ? L"Everything is installed. It starts when you open the menu."
-                                           : L"Off: you don't have Everything, a free program that finds files.");
+                                           : L"Off for files, only math: you don't have Everything, a free program.");
     EnableWindow(g_everythingButton, !found);
     EnableWindow(g_recheckButton, !found);
+}
+
+void centerSettings() { // on the screen with your mouse, a bit low because the volumes are at the top
+    POINT mouse = {};
+    GetCursorPos(&mouse);
+    Screen screen;
+    RECT size = {};
+    if (!readScreen(MonitorFromPoint(mouse, MONITOR_DEFAULTTOPRIMARY), screen) || !GetWindowRect(g_window, &size)) return;
+    const int spaceX = screen.work.right - screen.work.left - (size.right - size.left);
+    const int spaceY = screen.work.bottom - screen.work.top - (size.bottom - size.top);
+    SetWindowPos(g_window, nullptr, screen.work.left + spaceX / 2, screen.work.top + (std::max)(0, spaceY * 2 / 3), 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// You moved the settings to another screen: the menu comes along.
+void followSettings() {
+    if (!g_preview) return;
+    const RECT screen = monitorArea(MonitorFromWindow(g_window, MONITOR_DEFAULTTOPRIMARY));
+    if (screen.left == g_mixerMonitor.left && screen.top == g_mixerMonitor.top) return;
+    closeMenu();
+    openMenu(true);
 }
 
 void showSettings() {
@@ -4943,8 +6246,11 @@ void showSettings() {
     setCheck(g_overlayCheck, g_settings.overlay);
     setCheck(g_overlayMoreCheck, g_settings.overlayMore);
     setCheck(g_mixerCheck, g_settings.mixer);
-    g_chosenColor = g_settings.accentColor;
+    g_chosen = g_settings;
     InvalidateRect(g_colorExample, nullptr, TRUE);
+    setCheck(g_windowsColorCheck, g_settings.windowsColor);
+    InvalidateRect(g_textSlider, nullptr, FALSE);
+    InvalidateRect(g_backgroundSlider, nullptr, FALSE);
     setCheck(g_screenshotsCheck, g_settings.screenshots);
     setCheck(g_notifyCheck, g_settings.notify);
     setCheck(g_hexChoice, !g_settings.pickRgb);
@@ -4954,8 +6260,10 @@ void showSettings() {
     enableChoices();
     showSpotifyStatus();
     showEverythingStatus();
+    if (!IsWindowVisible(g_window)) centerSettings();
     ShowWindow(g_window, SW_SHOWNORMAL);
     SetForegroundWindow(g_window);
+    openMenu(true); // around it, so you see what you change
     for (const Control& control : g_controls) { // not in a key box, because that takes every key
         if (control.look == Look::Tab) { SetFocus(control.window); break; }
     }
@@ -4979,11 +6287,14 @@ void chooseColor() {
     CHOOSECOLORW info = {};
     info.lStructSize = sizeof(info);
     info.hwndOwner = g_window;
-    info.rgbResult = g_chosenColor;
+    info.rgbResult = g_chosen.accentColor;
     info.lpCustColors = own;
     info.Flags = CC_RGBINIT | CC_FULLOPEN;
     if (!ChooseColorW(&info)) return; // cancelled
-    g_chosenColor = info.rgbResult;
+    g_chosen.accentColor = info.rgbResult;
+    refreshAll();
+    InvalidateRect(g_window, nullptr, FALSE);
+    for (const Control& control : g_controls) InvalidateRect(control.window, nullptr, FALSE); // the switches have this color too
     InvalidateRect(g_colorExample, nullptr, TRUE);
 }
 
@@ -5067,7 +6378,7 @@ void connectSpotify() {
 
 // Checks the keybinds of the tools that are on. Shows what's wrong and returns
 // false if they can't be used.
-bool checkKeybinds(const WORD (&chosen)[ACTION_COUNT], const Settings& settings) {
+bool checkKeybinds(const DWORD (&chosen)[ACTION_COUNT], const Settings& settings) {
     bool anySpotify = false;
     std::wstring doubts; // allowed, but maybe not what you meant
     int first = -1;      // the first action with one
@@ -5078,10 +6389,6 @@ bool checkKeybinds(const WORD (&chosen)[ACTION_COUNT], const Settings& settings)
     for (int i = 0; i < ACTION_COUNT; i++) {
         if (chosen[i] == 0) continue; // empty box: this action gets no keybind
         if (i < MIXER_ACTION || i == LIKE_ACTION) anySpotify = true;
-        if (i == HOLD_ACTION && (HIBYTE(chosen[i]) & (HOTKEYF_CONTROL | HOTKEYF_SHIFT | HOTKEYF_ALT))) {
-            warnAbout(i, L"use one key or mouse button, without Ctrl, Shift or Alt.");
-            return false;
-        }
         for (int j = 0; j < i; j++) {
             // A mouse button can do both: its action happens when you let go without a letter.
             if ((i == HOLD_ACTION || j == HOLD_ACTION) && isMouseButton(LOBYTE(chosen[i]))) continue;
@@ -5116,7 +6423,11 @@ Settings readChoices() {
     changed.overlay     = isChecked(g_overlayCheck);
     changed.overlayMore = isChecked(g_overlayMoreCheck);
     changed.mixer       = isChecked(g_mixerCheck);
-    changed.accentColor = g_chosenColor;
+    changed.accentColor = g_chosen.accentColor;
+    changed.windowsColor = isChecked(g_windowsColorCheck);
+    changed.textOpacity = g_chosen.textOpacity;
+    changed.backgroundOpacity = g_chosen.backgroundOpacity;
+    changed.places      = g_chosen.places;
     changed.screenshots = isChecked(g_screenshotsCheck);
     changed.notify      = isChecked(g_notifyCheck);
     changed.pickRgb     = isChecked(g_rgbChoice);
@@ -5134,16 +6445,135 @@ bool hasChanges() {
     GetWindowTextW(g_clientBox, client, ARRAYSIZE(client));
     bool same = now.startup == old.startup && now.updates == old.updates && now.spotify == old.spotify &&
                 now.overlay == old.overlay && now.overlayMore == old.overlayMore && now.mixer == old.mixer &&
-                now.accentColor == old.accentColor && now.screenshots == old.screenshots &&
+                now.accentColor == old.accentColor && now.windowsColor == old.windowsColor &&
+                now.textOpacity == old.textOpacity && now.backgroundOpacity == old.backgroundOpacity && now.places == old.places && now.screenshots == old.screenshots &&
                 now.notify == old.notify && now.pickRgb == old.pickRgb && now.folder == old.folder && widen(g_clientId) == client;
     for (const Action& action : g_actions) same = same && action.chosen == action.keybind;
     return !same;
 }
 
+// ---------- the color of Windows ----------
+
+// Windows has no function for this, so it's done where the Windows settings keep it.
+
+const wchar_t* const DWM_KEY = L"Software\\Microsoft\\Windows\\DWM";
+const wchar_t* const ACCENT_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent";
+const wchar_t* const DESKTOP_KEY = L"Control Panel\\Desktop";
+
+struct RegistryValue {
+    const wchar_t* key;
+    const wchar_t* name;
+    DWORD type;
+};
+const RegistryValue WINDOWS_COLORS[] = {
+    {DWM_KEY,     L"AccentColor",           REG_DWORD},
+    {DWM_KEY,     L"ColorizationColor",     REG_DWORD},
+    {DWM_KEY,     L"ColorizationAfterglow", REG_DWORD},
+    {ACCENT_KEY,  L"AccentPalette",         REG_BINARY},
+    {ACCENT_KEY,  L"AccentColorMenu",       REG_DWORD},
+    {ACCENT_KEY,  L"StartColorMenu",        REG_DWORD},
+    {DESKTOP_KEY, L"AutoColorization",      REG_DWORD}, // 1 = follows your wallpaper
+};
+
+std::vector<BYTE> readRegistry(const RegistryValue& value) {
+    std::vector<BYTE> data(64);
+    DWORD size = static_cast<DWORD>(data.size());
+    const DWORD kind = value.type == REG_BINARY ? RRF_RT_REG_BINARY : RRF_RT_REG_DWORD;
+    if (RegGetValueW(HKEY_CURRENT_USER, value.key, value.name, kind, nullptr, data.data(), &size) != ERROR_SUCCESS) return {};
+    data.resize(size);
+    return data;
+}
+
+bool writeRegistry(const RegistryValue& value, const std::vector<BYTE>& data) {
+    return RegSetKeyValueW(HKEY_CURRENT_USER, value.key, value.name, value.type, data.data(),
+                           static_cast<DWORD>(data.size())) == ERROR_SUCCESS;
+}
+
+std::vector<BYTE> numberBytes(DWORD number) {
+    return {static_cast<BYTE>(number), static_cast<BYTE>(number >> 8), static_cast<BYTE>(number >> 16), static_cast<BYTE>(number >> 24)};
+}
+
+// Tells all programs to look again. Some answer slowly, so not on the main thread.
+DWORD WINAPI announceColor(void*) {
+    DWORD_PTR result = 0;
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"),
+                        SMTO_ABORTIFHUNG, 500, &result);
+    return 0;
+}
+
+void announceWindowsColor() {
+    HANDLE thread = CreateThread(nullptr, 0, announceColor, nullptr, 0, nullptr);
+    if (thread) CloseHandle(thread);
+}
+
+// Towards white (positive) or black (negative), from -100 to 100.
+COLORREF shade(COLORREF color, int amount) {
+    auto part = [amount](int value) { return amount > 0 ? value + (255 - value) * amount / 100 : value * (100 + amount) / 100; };
+    return RGB(part(GetRValue(color)), part(GetGValue(color)), part(GetBValue(color)));
+}
+
+bool windowsColorSaved() { return readNumber(L"WindowsColor", L"Saved", 0) != 0; }
+
+bool setWindowsColor(COLORREF color) {
+    if (!windowsColorSaved()) { // remember yours, to put it back later
+        bool ok = true;
+        for (const RegistryValue& value : WINDOWS_COLORS) {
+            const std::vector<BYTE> old = readRegistry(value);
+            ok = writeText(L"WindowsColor", value.name, widen(toHex(old.data(), old.size()))) && ok;
+        }
+        if (!ok || !writeText(L"WindowsColor", L"Saved", L"1")) return false; // then don't touch it
+    }
+    const DWORD bgr = 0xFF000000 | color; // a COLORREF is already blue, green, red
+    const DWORD rgb = 0xC4000000 | GetRValue(color) << 16 | GetGValue(color) << 8 | GetBValue(color);
+    std::vector<BYTE> palette = readRegistry(WINDOWS_COLORS[3]);
+    if (palette.size() != 32) { // 8 colors, from light to dark; the last one is something else
+        palette.assign(32, 0);
+        for (int i = 0; i < 3; i++) palette[28 + i] = static_cast<BYTE>(color >> (8 * i));
+    }
+    const int shades[] = {60, 40, 20, 0, -15, -30, -50};
+    for (int i = 0; i < 7; i++) {
+        const COLORREF one = shade(color, shades[i]);
+        palette[i * 4] = GetRValue(one);
+        palette[i * 4 + 1] = GetGValue(one);
+        palette[i * 4 + 2] = GetBValue(one);
+        palette[i * 4 + 3] = 0;
+    }
+    const std::vector<BYTE> values[] = {numberBytes(bgr), numberBytes(rgb), numberBytes(rgb), palette, numberBytes(bgr),
+                                        numberBytes(0xFF000000 | shade(color, -15)), numberBytes(0)};
+    bool ok = true;
+    for (size_t i = 0; i < ARRAYSIZE(WINDOWS_COLORS); i++) ok = writeRegistry(WINDOWS_COLORS[i], values[i]) && ok;
+    announceWindowsColor();
+    return ok;
+}
+
+// "ours" is the color that CTools gave to Windows.
+void restoreWindowsColor(COLORREF ours) {
+    if (!windowsColorSaved()) return;
+    writeText(L"WindowsColor", L"Saved", L"0");
+    // If you picked another color in Windows since then, keep that one.
+    bool stillOurs = false;
+    for (int i : {0, 4}) {
+        std::vector<BYTE> now = readRegistry(WINDOWS_COLORS[i]);
+        now.resize(3);
+        stillOurs = stillOurs || (now[0] == GetRValue(ours) && now[1] == GetGValue(ours) && now[2] == GetBValue(ours));
+    }
+    if (!stillOurs) return;
+    for (const RegistryValue& value : WINDOWS_COLORS) {
+        wchar_t text[200] = L"";
+        GetPrivateProfileStringW(L"WindowsColor", value.name, L"", text, ARRAYSIZE(text), SETTINGS_FILE);
+        const std::vector<BYTE> old = fromHex(narrow(text));
+        if (old.empty()) RegDeleteKeyValueW(HKEY_CURRENT_USER, value.key, value.name); // it wasn't there
+        else writeRegistry(value, old);
+    }
+    announceWindowsColor();
+}
+
+// ---------- saving the settings ----------
+
 void saveSettings() {
     const Settings changed = readChoices();
 
-    WORD active[ACTION_COUNT]; // only the keybinds of tools that are on
+    DWORD active[ACTION_COUNT]; // only the keybinds of tools that are on
     for (int i = 0; i < ACTION_COUNT; i++) {
         active[i] = isTurnedOn(i, changed) ? g_actions[i].chosen : 0;
     }
@@ -5162,12 +6592,19 @@ void saveSettings() {
         return;
     }
 
+    const Settings old = g_settings;
     g_settings = changed;
+    closeMenu();
     for (Action& action : g_actions) action.keybind = action.chosen;
     ShowWindow(g_window, SW_HIDE);
     configureScreenshots();
     if (!writeSettings()) {
         warn(L"The settings work now, but could not be saved in C:\\ctools\\settings.ini.");
+    }
+    if (changed.windowsColor && (!old.windowsColor || changed.accentColor != old.accentColor)) {
+        if (!setWindowsColor(changed.accentColor)) warn(L"Could not change the color of Windows.");
+    } else if (!changed.windowsColor && old.windowsColor) {
+        restoreWindowsColor(old.accentColor);
     }
     if (startupEnabled() != g_settings.startup && !setStartup(g_settings.startup)) {
         warn(L"Could not change the startup setting.");
@@ -5184,6 +6621,7 @@ void activateKeybinds() {
 }
 
 void cancelSettings() {
+    closeMenu();
     ShowWindow(g_window, SW_HIDE);
     activateKeybinds();
 }
@@ -5219,12 +6657,12 @@ void createControls(HWND window) {
 
     g_updateButton = add(Look::Button, L"Check for updates", 212, 18, 150, 30, ID_UPDATE);
     g_updateText = add(Look::Hint, L"", 374, 17, 290, 34, 0);
-    const wchar_t* pages[PAGE_COUNT] = {L"Spotify", L"Menu", L"Screenshots", L"Tools", L"General"};
+    const wchar_t* pages[PAGE_COUNT] = {L"Spotify", L"Menu", L"Layout", L"Screenshots", L"Tools", L"General"};
     for (int i = 0; i < PAGE_COUNT; i++) add(Look::Tab, pages[i], 12, HEADER + 16 + i * 40, SIDEBAR - 24, 34, ID_TAB + i);
 
     page = PAGE_SPOTIFY;
     g_spotifyCheck = add(Look::Toggle, L"Use the Spotify keybinds", LEFT, 78, WIDE, 30, ID_TOGGLE);
-    add(Look::Hint, L"Click a box, then press a key or mouse button.", LEFT, 110, WIDE, 18, 0);
+    add(Look::Hint, L"Click a box, then press a key, a mouse button or a combination.", LEFT, 110, WIDE, 18, 0);
     for (int i = 0; i < MIXER_ACTION; i++) addKeyBox(i, g_actions[i].label, 134 + i * 35);
     addKeyBox(LIKE_ACTION, g_actions[LIKE_ACTION].label, 309);
     g_overlayCheck = add(Look::Toggle, L"Show the song when you skip or pause", LEFT, 349, WIDE, 30, ID_TOGGLE);
@@ -5238,14 +6676,30 @@ void createControls(HWND window) {
     add(Look::Hint, L"Volumes, search, folders, windows and your Spotify song.", LEFT, 110, WIDE, 18, 0);
     addKeyBox(MIXER_ACTION, L"Open / close", 134);
     addKeyBox(HOLD_ACTION, g_actions[HOLD_ACTION].label, 169);
-    add(Look::Hint, L"Hold that button and press a letter to open a program.", LEFT, 202, WIDE, 18, 0);
-    add(Look::Label, L"Accent color", LEFT, 245, 130, 20, 0);
-    g_colorExample = add(Look::Label, L"Bars and headings", MIDDLE + 10, 245, 238, 20, 0);
-    add(Look::Button, L"Change", LAST, 240, 80, 30, ID_COLOR);
-    add(Look::Label, L"Search bar", LEFT, 300, WIDE, 20, 0);
-    g_everythingText = add(Look::Hint, L"", LEFT, 322, WIDE, 18, 0);
-    g_everythingButton = add(Look::Button, L"Download Everything", LEFT, 348, 170, 30, ID_EVERYTHING);
-    g_recheckButton = add(Look::Button, L"Check again", 364, 348, 110, 30, ID_RECHECK);
+    add(Look::Hint, L"Hold that and press a letter to open a program.", LEFT, 202, WIDE, 18, 0);
+    add(Look::Label, L"Search bar", LEFT, 245, WIDE, 20, 0);
+    g_everythingText = add(Look::Hint, L"", LEFT, 267, WIDE, 18, 0);
+    g_everythingButton = add(Look::Button, L"Download Everything", LEFT, 293, 170, 30, ID_EVERYTHING);
+    g_recheckButton = add(Look::Button, L"Check again", 364, 293, 110, 30, ID_RECHECK);
+
+    page = PAGE_LAYOUT;
+    add(Look::Label, L"Accent color", LEFT, 83, 130, 20, 0);
+    g_colorExample = add(Look::Label, L"Bars and headings", MIDDLE + 10, 83, 238, 20, 0);
+    add(Look::Button, L"Change", LAST, 78, 80, 30, ID_COLOR);
+    g_windowsColorCheck = add(Look::Toggle, L"Give Windows the same color", LEFT, 114, WIDE, 30, ID_TOGGLE);
+    add(Look::Label, L"Opacity", LEFT, 170, WIDE, 20, 0);
+    auto addSlider = [&](const wchar_t* label, int y, int id) {
+        add(Look::Label, label, LEFT, y + 5, 130, 20, 0);
+        HWND slider = add(Look::Slider, label, MIDDLE, y, 338, 30, id);
+        g_buttonProc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(slider, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(sliderProc)));
+        return slider;
+    };
+    g_textSlider = addSlider(L"Text and icons", 194, ID_TEXT);
+    g_backgroundSlider = addSlider(L"Background", 228, ID_BACKGROUND);
+    add(Look::Label, L"Position", LEFT, 290, WIDE, 20, 0);
+    add(Look::Hint, L"Drag the parts of the menu around this window to move them.", LEFT, 312, WIDE, 18, 0);
+    add(Look::Button, L"Reset positions", LEFT, 338, 140, 30, ID_RESET);
 
     page = PAGE_SCREENSHOTS;
     g_screenshotsCheck = add(Look::Toggle, L"Save screenshots automatically", LEFT, 78, WIDE, 30, ID_TOGGLE);
@@ -5278,6 +6732,19 @@ void createControls(HWND window) {
 
 // ---------- window messages ----------
 
+// We kept this click, but it wasn't for a combination. So other programs get it now.
+void clickAgain(BYTE button) {
+    INPUT clicks[2] = {};
+    for (INPUT& click : clicks) {
+        click.type = INPUT_MOUSE;
+        click.mi.dwExtraInfo = OUR_CLICK;
+        if (button != VK_MBUTTON) click.mi.mouseData = button == VK_XBUTTON1 ? XBUTTON1 : XBUTTON2;
+    }
+    clicks[0].mi.dwFlags = button == VK_MBUTTON ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_XDOWN;
+    clicks[1].mi.dwFlags = button == VK_MBUTTON ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_XUP;
+    SendInput(2, clicks, sizeof(INPUT));
+}
+
 LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == g_taskbarCreated && g_taskbarCreated != 0) {
         addTrayIcon();
@@ -5309,7 +6776,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         }
         if (index >= LETTER_ID) {
-            letterPressed(static_cast<BYTE>(index - LETTER_ID));
+            letterPressed(static_cast<BYTE>(index - (index >= LETTER_ID2 ? LETTER_ID2 : LETTER_ID)));
             return 0;
         }
         if (index < 0 || index >= ACTION_COUNT) return 0;
@@ -5349,7 +6816,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (isQuiet()) startNewVersion();
         }
         else if (wParam == HOLD_TIMER) {
-            if (GetAsyncKeyState(g_holdKey) & 0x8000) return 0; // still down
+            if (isDown(g_holdKey)) return 0;
             KillTimer(window, HOLD_TIMER);
             stopLetters();
         }
@@ -5376,6 +6843,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_RELEASED: { // wParam is the mouse button, lParam the index of its action
         if (wParam == 0) { // left or right: maybe that was the last thing to wait for
             stopUnusedHook();
+            return 0;
+        }
+        if (lParam == NORMAL_CLICK) {
+            clickAgain(static_cast<BYTE>(wParam));
             return 0;
         }
         bool switched = wParam == g_holdKey && g_letterUsed;
@@ -5440,6 +6911,22 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_CTLCOLOREDIT:
         return colorControl(reinterpret_cast<HDC>(wParam), reinterpret_cast<HWND>(lParam), message == WM_CTLCOLOREDIT);
 
+    case WM_ACTIVATEAPP: // the menu around the settings shouldn't cover other programs
+        if (wParam && IsWindowVisible(window)) openMenu(true);
+        else if (!wParam && g_preview) closeMenu();
+        break;
+
+    case WM_EXITSIZEMOVE:
+        followSettings();
+        return 0;
+
+    case WM_DRAW_BLOCK: {
+        const int block = static_cast<int>(wParam);
+        g_blocks[block].waiting = false;
+        if (g_blocks[block].shown) drawBlock(block);
+        return 0;
+    }
+
     case WM_ACTIVATE: // you may just have installed Everything
         if (LOWORD(wParam) != WA_INACTIVE && IsWindowVisible(window)) showEverythingStatus();
         break;
@@ -5502,6 +6989,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         case ID_BROWSE:     browseFolder(); break;
         case ID_CONNECT:    connectSpotify(); break;
         case ID_COLOR:      chooseColor(); break;
+        case ID_RESET:
+            g_chosen.places = {};
+            placeAll();
+            break;
         case MENU_SETTINGS: showSettings(); break;
         case MENU_FOLDER:   openScreenshotFolder(); break;
         case MENU_QUIT:     DestroyWindow(window); break;
@@ -5612,6 +7103,8 @@ void uninstall() {
     closeRunningCTools();
     RegDeleteKeyValueW(HKEY_CURRENT_USER, STARTUP_KEY, APP_NAME);
     RegDeleteTreeW(HKEY_CURRENT_USER, APPS_KEY);
+    restoreWindowsColor(readColor(L"Menu", L"AccentColor", ACCENT_COLOR));
+    writeText(L"Menu", L"WindowsColor", L"0");
     if (MessageBoxW(nullptr, L"Also delete your CTools settings and keybinds?\n\nYour screenshots always stay.",
                     APP_NAME, MB_YESNO | MB_ICONQUESTION) == IDYES) {
         DeleteFileW(SETTINGS_FILE);
@@ -5633,6 +7126,7 @@ void openSettingsAgain(const char* arguments) {
     showSettings();
     if (complete && MonitorFromPoint({x + 50, y + 20}, MONITOR_DEFAULTTONULL)) {
         SetWindowPos(g_window, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        followSettings();
     }
     if (complete && page >= 0 && page < PAGE_COUNT) showPage(page);
     SetWindowTextW(g_updateText, (std::wstring(L"Updated to version ") + VERSION + L".").c_str());
