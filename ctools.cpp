@@ -48,6 +48,7 @@
 #include <audiopolicy.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -61,7 +62,7 @@ const wchar_t* const APP_NAME     = L"CTools";
 const wchar_t* const SETTINGS_FOLDER = L"C:\\ctools";
 const wchar_t* const SETTINGS_FILE   = L"C:\\ctools\\settings.ini";
 const wchar_t* const INSTALLED_EXE   = L"C:\\ctools\\ctools.exe";
-const wchar_t* const VERSION         = L"1.5"; // the same as the release on GitHub
+const wchar_t* const VERSION         = L"1.6"; // the same as the release on GitHub
 // Updates only come from the releases of this page.
 const wchar_t* const GITHUB_PAGE     = L"https://github.com/chaeriz19/ctools";
 const wchar_t* const GITHUB_LATEST   = L"/repos/chaeriz19/ctools/releases/latest";
@@ -4198,10 +4199,11 @@ LRESULT CALLBACK keyBoxProc(HWND box, UINT message, WPARAM wParam, LPARAM lParam
 // CTools looks at the newest release on its own GitHub page. If that is newer, it
 // downloads ctools.exe, checks it, and starts it once you're not using CTools.
 
-enum class UpdateResult { Newest, Failed, Ready };
+enum class UpdateResult { Newest, Failed, Found, Ready };
 
 HANDLE g_updateWork = nullptr;          // you clicked "Check for updates"
 std::wstring g_readyVersion;            // installed, but not started yet
+bool g_updateAsked = false;             // you clicked the button, so you're waiting for it
 HWND g_updateButton, g_updateText;      // in the settings window
 
 std::wstring oldExe() { return std::wstring(INSTALLED_EXE) + L".old"; }
@@ -4276,6 +4278,9 @@ UpdateResult checkForUpdate(std::wstring& version) {
     }
     if (expected.size() != 71 || expected.compare(0, 7, "sha256:") != 0) return UpdateResult::Failed;
 
+    auto* found = new std::wstring(widen(tag));
+    if (!PostMessageW(g_window, WM_UPDATE, static_cast<WPARAM>(UpdateResult::Found), reinterpret_cast<LPARAM>(found))) delete found;
+
     // The address is made here, so it can't point to another website.
     std::string exe;
     const std::wstring path = GITHUB_DOWNLOAD + widen(tag) + L"/ctools.exe";
@@ -4311,33 +4316,58 @@ bool isQuiet() {
     return !IsWindowVisible(g_window) && !g_mixerOpen && !g_overlayActive && !g_swapping && !g_loggingIn && !g_opening;
 }
 
+bool hasChanges();
+extern int g_page;
+
 void startNewVersion() {
     if (g_readyVersion.empty()) return;
     KillTimer(g_window, UPDATE_TIMER);
-    HINSTANCE result = ShellExecuteW(nullptr, L"open", INSTALLED_EXE, L"--updated", SETTINGS_FOLDER, SW_SHOWNORMAL);
+    std::wstring arguments = L"--updated";
+    if (IsWindowVisible(g_window)) { // then the new version opens them again, at the same place
+        RECT place = {};
+        GetWindowRect(g_window, &place);
+        arguments += L" --settings " + std::to_wstring(g_page) + L" " + std::to_wstring(place.left) + L" " + std::to_wstring(place.top);
+    }
+    AllowSetForegroundWindow(ASFW_ANY); // so its window may come to the front
+    HINSTANCE result = ShellExecuteW(nullptr, L"open", INSTALLED_EXE, arguments.c_str(), SETTINGS_FOLDER, SW_SHOWNORMAL);
     // If that fails, the new version starts together with Windows next time.
     if (reinterpret_cast<INT_PTR>(result) > 32) DestroyWindow(g_window);
 }
 
 void updateArrived(UpdateResult result, const std::wstring& version) {
-    EnableWindow(g_updateButton, TRUE);
-    if (result == UpdateResult::Ready) {
-        g_readyVersion = version;
-        SetWindowTextW(g_updateButton, L"Restart CTools");
-        SetWindowTextW(g_updateText, (L"Version " + version + L" is ready. It starts when you close this window.").c_str());
-        SetTimer(g_window, UPDATE_TIMER, 2000, nullptr);
+    if (result == UpdateResult::Found) {
+        EnableWindow(g_updateButton, FALSE);
+        SetWindowTextW(g_updateText, (L"Downloading version " + version + L"...").c_str());
         return;
     }
-    SetWindowTextW(g_updateText, result == UpdateResult::Newest ? L"You have the newest version."
-                                                                : L"Couldn't get the update. Try again later.");
+    EnableWindow(g_updateButton, TRUE);
+    const bool asked = g_updateAsked;
+    g_updateAsked = false;
+    if (result != UpdateResult::Ready) {
+        SetWindowTextW(g_updateText, result == UpdateResult::Newest ? L"You have the newest version."
+                                                                    : L"Couldn't get the update. Try again later.");
+        return;
+    }
+    g_readyVersion = version;
+    if (asked && !hasChanges()) {
+        startNewVersion();
+        return;
+    }
+    SetWindowTextW(g_updateButton, L"Restart now");
+    SetWindowTextW(g_updateText, (L"Version " + version + (asked ? L" is ready. Save or cancel your changes, then CTools restarts."
+                                                                 : L" is ready. CTools restarts when you close this window.")).c_str());
+    SetTimer(g_window, UPDATE_TIMER, 1000, nullptr);
 }
 
 void updateClicked() {
     if (!g_readyVersion.empty()) {
+        if (hasChanges() && MessageBoxW(g_window, L"Your changes aren't saved yet. Restart without them?", APP_NAME,
+                                        MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
         startNewVersion();
         return;
     }
     if (!g_updateWork) return;
+    g_updateAsked = true;
     EnableWindow(g_updateButton, FALSE);
     SetWindowTextW(g_updateText, L"Checking...");
     SetEvent(g_updateWork);
@@ -4723,7 +4753,8 @@ bool checkKeybinds(const WORD (&chosen)[ACTION_COUNT], const Settings& settings)
     return true;
 }
 
-void saveSettings() {
+// What the settings window shows now.
+Settings readChoices() {
     Settings changed;
     changed.startup     = isChecked(g_startupCheck);
     changed.updates     = isChecked(g_updatesCheck);
@@ -4737,6 +4768,25 @@ void saveSettings() {
     wchar_t folder[MAX_PATH] = L"";
     GetWindowTextW(g_folderBox, folder, MAX_PATH);
     changed.folder = folder;
+    return changed;
+}
+
+// Is there something in the settings window that isn't saved yet?
+bool hasChanges() {
+    if (!IsWindowVisible(g_window)) return false;
+    const Settings now = readChoices(), &old = g_settings;
+    wchar_t client[100] = L"";
+    GetWindowTextW(g_clientBox, client, ARRAYSIZE(client));
+    bool same = now.startup == old.startup && now.updates == old.updates && now.spotify == old.spotify &&
+                now.overlay == old.overlay && now.overlayMore == old.overlayMore && now.mixer == old.mixer &&
+                now.accentColor == old.accentColor && now.screenshots == old.screenshots &&
+                now.notify == old.notify && now.folder == old.folder && widen(g_clientId) == client;
+    for (const Action& action : g_actions) same = same && action.chosen == action.keybind;
+    return !same;
+}
+
+void saveSettings() {
+    const Settings changed = readChoices();
 
     WORD active[ACTION_COUNT]; // only the keybinds of tools that are on
     for (int i = 0; i < ACTION_COUNT; i++) {
@@ -5189,6 +5239,18 @@ void uninstall() {
 
 // ---------- start ----------
 
+// After an update: "--settings 1 300 200" is the page and the place it had.
+void openSettingsAgain(const char* arguments) {
+    int page = PAGE_SPOTIFY, x = 0, y = 0;
+    const bool complete = std::sscanf(arguments, "--settings %d %d %d", &page, &x, &y) == 3;
+    showSettings();
+    if (complete && MonitorFromPoint({x + 50, y + 20}, MONITOR_DEFAULTTONULL)) {
+        SetWindowPos(g_window, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    }
+    if (complete && page >= 0 && page < PAGE_COUNT) showPage(page);
+    SetWindowTextW(g_updateText, (std::wstring(L"Updated to version ") + VERSION + L".").c_str());
+}
+
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR commandLine, int) {
     if (commandLine && std::strstr(commandLine, "--uninstall")) {
         uninstall();
@@ -5280,7 +5342,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR commandLine, int) {
     if (firstRun) showSettings();
     else activateKeybinds();
     startUpdates();
-    if (updated) notify(L"CTools is updated", std::wstring(L"You now have version ") + VERSION + L".");
+    const char* reopen = updated ? std::strstr(commandLine, "--settings") : nullptr;
+    if (reopen) openSettingsAgain(reopen);
+    else if (updated) notify(L"CTools is updated", std::wstring(L"You now have version ") + VERSION + L".");
 
     // GetMessage sleeps until something happens, so this uses no CPU while waiting.
     MSG message;
@@ -5289,5 +5353,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR commandLine, int) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    // Stops the other threads at once. A new version waits until we're gone.
+    ExitProcess(0);
     return 0;
 }
