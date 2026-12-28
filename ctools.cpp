@@ -62,7 +62,7 @@ const wchar_t* const APP_NAME     = L"CTools";
 const wchar_t* const SETTINGS_FOLDER = L"C:\\ctools";
 const wchar_t* const SETTINGS_FILE   = L"C:\\ctools\\settings.ini";
 const wchar_t* const INSTALLED_EXE   = L"C:\\ctools\\ctools.exe";
-const wchar_t* const VERSION         = L"1.7"; // the same as the release on GitHub
+const wchar_t* const VERSION         = L"1.8"; // the same as the release on GitHub
 // Updates only come from the releases of this page.
 const wchar_t* const GITHUB_PAGE     = L"https://github.com/chaeriz19/ctools";
 const wchar_t* const GITHUB_LATEST   = L"/repos/chaeriz19/ctools/releases/latest";
@@ -527,8 +527,8 @@ int registerCurrent() {
     return registerAll(keybinds);
 }
 
-// A global keybind is taken away from every other program. So a bare "P", or
-// Shift+P, would mean you can never type that letter again.
+// A global keybind is taken away from every other program. So with a bare "P", or
+// Shift+P, you can't type that letter anymore. You may do that, but not by accident.
 bool blocksTyping(WORD keybind) {
     if (HIBYTE(keybind) & (HOTKEYF_CONTROL | HOTKEYF_ALT)) return false;
     BYTE key = LOBYTE(keybind);
@@ -536,9 +536,11 @@ bool blocksTyping(WORD keybind) {
     bool numpad        = key >= VK_NUMPAD0 && key <= VK_DIVIDE;
     bool punctuation   = (key >= VK_OEM_1 && key <= VK_OEM_3) ||
                          (key >= VK_OEM_4 && key <= VK_OEM_102);
-    bool arrows        = key >= VK_LEFT && key <= VK_DOWN;
-    return letterOrDigit || numpad || punctuation || arrows || key == VK_SPACE ||
-           key == VK_MBUTTON;
+    // The arrows, Home, End and Page Up/Down. The numpad has these too, without Num Lock.
+    bool moving        = key >= VK_PRIOR && key <= VK_DOWN;
+    bool editing       = key == VK_SPACE || key == VK_RETURN || key == VK_TAB || key == VK_ESCAPE ||
+                         key == VK_BACK || key == VK_DELETE || key == VK_INSERT;
+    return letterOrDigit || numpad || punctuation || moving || editing || key == VK_MBUTTON;
 }
 
 bool modifierHeld() { return heldModifiers() != 0; }
@@ -4333,6 +4335,9 @@ void chooseKeybind(HWND box, WORD keybind) {
 // A normal text box, except that pressing something shows its name.
 LRESULT CALLBACK keyBoxProc(HWND box, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
+    case WM_GETDLGCODE:
+        return DLGC_WANTALLKEYS; // also Tab, Enter and Escape
+
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: { // SYSKEYDOWN is used when Alt is held
         BYTE key = static_cast<BYTE>(wParam);
@@ -4340,10 +4345,6 @@ LRESULT CALLBACK keyBoxProc(HWND box, UINT message, WPARAM wParam, LPARAM lParam
             key == VK_LWIN || key == VK_RWIN) return 0; // wait for the real key
 
         BYTE flags = heldModifiers();
-        if (flags == 0 && (key == VK_BACK || key == VK_DELETE)) {
-            chooseKeybind(box, 0); // clear the box
-            return 0;
-        }
         if (lParam & (1 << 24)) flags |= HOTKEYF_EXT;
         chooseKeybind(box, MAKEWORD(key, flags));
         return 0;
@@ -4955,7 +4956,9 @@ void showSettings() {
     showEverythingStatus();
     ShowWindow(g_window, SW_SHOWNORMAL);
     SetForegroundWindow(g_window);
-    SetFocus(g_actions[0].keyBox);
+    for (const Control& control : g_controls) { // not in a key box, because that takes every key
+        if (control.look == Look::Tab) { SetFocus(control.window); break; }
+    }
 }
 
 void warn(const wchar_t* text) {
@@ -5066,18 +5069,17 @@ void connectSpotify() {
 // false if they can't be used.
 bool checkKeybinds(const WORD (&chosen)[ACTION_COUNT], const Settings& settings) {
     bool anySpotify = false;
+    std::wstring doubts; // allowed, but maybe not what you meant
+    int first = -1;      // the first action with one
+    auto doubt = [&](int action, const std::wstring& text) {
+        doubts += text + L"\n";
+        if (first < 0) first = action;
+    };
     for (int i = 0; i < ACTION_COUNT; i++) {
         if (chosen[i] == 0) continue; // empty box: this action gets no keybind
         if (i < MIXER_ACTION || i == LIKE_ACTION) anySpotify = true;
         if (i == HOLD_ACTION && (HIBYTE(chosen[i]) & (HOTKEYF_CONTROL | HOTKEYF_SHIFT | HOTKEYF_ALT))) {
             warnAbout(i, L"use one key or mouse button, without Ctrl, Shift or Alt.");
-            return false;
-        }
-        if (blocksTyping(chosen[i])) {
-            warnAbout(i, i == HOLD_ACTION ? L"you could no longer use that key or button normally.\n"
-                                              L"Pick a side button or something like F8."
-                                            : L"you could no longer use that key or button normally.\n"
-                                              L"Add Ctrl or Alt, or pick something like F8.");
             return false;
         }
         for (int j = 0; j < i; j++) {
@@ -5088,20 +5090,21 @@ bool checkKeybinds(const WORD (&chosen)[ACTION_COUNT], const Settings& settings)
                 return false;
             }
         }
+        // Only ask about new ones: you already said yes to the rest.
+        if (blocksTyping(chosen[i]) && chosen[i] != g_actions[i].keybind) {
+            wchar_t name[100] = L"";
+            GetWindowTextW(g_actions[i].keyBox, name, ARRAYSIZE(name));
+            doubt(i, std::wstring(g_actions[i].label) + L" uses " + name + L". That key then no longer works in other programs.");
+        }
     }
-    if (settings.spotify && !anySpotify) {
-        warn(L"Click a box and press the key or mouse button you want, or turn the Spotify keybinds off.");
-        return false;
-    }
-    if (settings.mixer && chosen[MIXER_ACTION] == 0) {
-        warnAbout(MIXER_ACTION, L"click its box and press Ctrl with another key or mouse button, or turn the menu off.");
-        return false;
-    }
-    if (settings.mixer && !(HIBYTE(chosen[MIXER_ACTION]) & HOTKEYF_CONTROL)) {
-        warnAbout(MIXER_ACTION, L"use Ctrl together with another key or mouse button.");
-        return false;
-    }
-    return true;
+    if (settings.spotify && !anySpotify) doubt(0, L"The Spotify keybinds are on, but you haven't set one.");
+    if (settings.mixer && chosen[MIXER_ACTION] == 0) doubt(MIXER_ACTION, L"The CTools menu is on, but has no keybind to open it.");
+    if (doubts.empty()) return true;
+
+    if (MessageBoxW(g_window, (doubts + L"\nSave it anyway?").c_str(), APP_NAME, MB_OKCANCEL | MB_ICONWARNING) == IDOK) return true;
+    showPage(pageOf(g_actions[first].keyBox));
+    SetFocus(g_actions[first].keyBox);
+    return false;
 }
 
 // What the settings window shows now.
