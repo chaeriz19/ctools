@@ -62,7 +62,7 @@ const wchar_t* const APP_NAME     = L"CTools";
 const wchar_t* const SETTINGS_FOLDER = L"C:\\ctools";
 const wchar_t* const SETTINGS_FILE   = L"C:\\ctools\\settings.ini";
 const wchar_t* const INSTALLED_EXE   = L"C:\\ctools\\ctools.exe";
-const wchar_t* const VERSION         = L"1.6"; // the same as the release on GitHub
+const wchar_t* const VERSION         = L"1.7"; // the same as the release on GitHub
 // Updates only come from the releases of this page.
 const wchar_t* const GITHUB_PAGE     = L"https://github.com/chaeriz19/ctools";
 const wchar_t* const GITHUB_LATEST   = L"/repos/chaeriz19/ctools/releases/latest";
@@ -91,6 +91,7 @@ constexpr UINT WM_QUEUE = WM_APP + 10;     // the queue thread has the next song
 constexpr UINT WM_PLAYLISTS = WM_APP + 12; // it also has the playlists you played last
 constexpr UINT WM_COVER = WM_APP + 14;    // it also has an album cover
 constexpr UINT WM_LOGIN = WM_APP + 11;     // logging in to Spotify is done
+constexpr UINT WM_PICKED = WM_APP + 16;   // you clicked while picking a color
 constexpr UINT WM_UPDATE = WM_APP + 15;   // the update thread is done checking
 constexpr UINT WM_NEW_CONFIG = WM_APP + 5; // tells that thread about new settings
 
@@ -102,6 +103,7 @@ constexpr int ID_CONNECT    = 151;
 constexpr int ID_COLOR      = 152;
 constexpr int LETTER_ID     = 1000; // keybinds 1000 + a letter: see startLetters
 
+constexpr UINT_PTR PICK_TIMER = 9;    // runs while you pick a color
 constexpr UINT_PTR UPDATE_TIMER = 8;  // waits for a quiet moment to start the new version
 constexpr UINT_PTR HOLD_TIMER = 7;    // waits until you let go of the key for the letters
 
@@ -111,7 +113,8 @@ constexpr int PANEL_SEARCH  = 1;
 constexpr int PANEL_FOLDERS = 2;
 constexpr int PANEL_WINDOWS = 3;
 constexpr int PANEL_PLAYLISTS = 4;
-constexpr int PANEL_COUNT   = 5;
+constexpr int PANEL_HEART   = 5; // likes the song
+constexpr int PANEL_COUNT   = 6;
 
 constexpr int ICON_ID       = 1;   // the number in ctools.rc
 constexpr int ID_TAB        = 160; // one for each page of the settings
@@ -123,6 +126,8 @@ constexpr int ID_RECHECK    = 192;
 constexpr int ID_OPEN_SETTINGS = 193;
 constexpr int ID_GITHUB     = 194;
 constexpr int ID_OPEN_FOLDER = 195;
+constexpr int ID_HEX        = 196;
+constexpr int ID_RGB        = 197;
 
 constexpr int MENU_SETTINGS = 201;
 constexpr int MENU_FOLDER   = 202;
@@ -140,6 +145,7 @@ struct Settings {
     bool overlayMore = true;   // and also the next songs and the playlists
     bool mixer = true;         // the menu
     COLORREF accentColor = ACCENT_COLOR; // of the bars and headings in the menu
+    bool pickRgb = false;      // the color picker copies rgb() instead of #hex
     bool screenshots = true;   // save screenshots
     bool notify = true;        // show a notification for each one
     std::wstring folder = L"D:\\Screenshots";
@@ -148,7 +154,7 @@ Settings g_settings;
 
 // ---------- the actions ----------
 
-enum class Command { Toggle, Play, Stop, Next, Previous, Mixer, Swap, Hold };
+enum class Command { Toggle, Play, Stop, Next, Previous, Mixer, Swap, Hold, Like, Pick };
 
 struct Action {
     const wchar_t* label;        // text in the settings window
@@ -171,14 +177,18 @@ Action g_actions[] = {
     {L"Swap screens",   L"SwapKey",  Command::Swap, MAKEWORD(VK_XBUTTON1, HOTKEYF_SHIFT), 0, nullptr, 0},
     // Hold this and press a letter to go to a program.
     {L"Hold + letter",  L"HoldKey",  Command::Hold, VK_XBUTTON1, 0, nullptr, 0},
+    {L"Like / unlike",  L"Like",     Command::Like,     0, 0, nullptr, 0},
+    {L"Pick a color",   L"Key",      Command::Pick,     0, 0, nullptr, 0},
 };
 constexpr int ACTION_COUNT = ARRAYSIZE(g_actions);
-constexpr int HOLD_ACTION = ACTION_COUNT - 1;
-constexpr int SWAP_ACTION = ACTION_COUNT - 2;
-constexpr int MIXER_ACTION = ACTION_COUNT - 3; // the ones before it are for Spotify
+constexpr int MIXER_ACTION = 5; // the ones before it are for Spotify
+constexpr int SWAP_ACTION = 6;
+constexpr int HOLD_ACTION = 7;
+constexpr int LIKE_ACTION = 8;  // also for Spotify
+constexpr int PICK_ACTION = 9;
 
 bool isTurnedOn(int action, const Settings& settings) {
-    if (action == SWAP_ACTION || action == HOLD_ACTION) return true; // an empty keybind is its off switch
+    if (action == SWAP_ACTION || action == HOLD_ACTION || action == PICK_ACTION) return true; // an empty keybind is its off switch
     return action == MIXER_ACTION ? settings.mixer : settings.spotify;
 }
 
@@ -186,6 +196,7 @@ bool isTurnedOn(int action, const Settings& settings) {
 const wchar_t* sectionOf(const Action& action) {
     if (action.command == Command::Swap) return L"Screens";
     if (action.command == Command::Hold) return L"Menu";
+    if (action.command == Command::Pick) return L"ColorPicker";
     return action.command == Command::Mixer ? L"Mixer" : L"Spotify";
 }
 
@@ -193,6 +204,8 @@ HWND g_window = nullptr;
 std::atomic<bool> g_mixerOpen{false};  // the menu is open
 HHOOK g_mouseHook = nullptr;           // only set while a mouse button is in use
 WORD g_mouseBinds[ACTION_COUNT] = {}; // the mouse keybinds that are active now
+void closePicker();
+
 BYTE g_holdKey = 0; // the key or mouse button to hold for the letters, 0 = none
 WNDPROC g_editProc = nullptr;          // the normal behaviour of a text box
 UINT g_taskbarCreated = 0; // Windows broadcasts this when the taskbar (re)starts
@@ -244,6 +257,7 @@ void loadSettings() {
     g_settings.overlay     = readNumber(L"Spotify", L"Overlay", 1) != 0;
     g_settings.overlayMore = readNumber(L"Spotify", L"OverlayMore", 1) != 0;
     g_settings.mixer       = readNumber(L"Mixer", L"Enabled", 1) != 0;
+    g_settings.pickRgb     = readNumber(L"ColorPicker", L"Rgb", 0) != 0;
     g_settings.accentColor = readColor(L"Menu", L"AccentColor", ACCENT_COLOR);
     g_settings.screenshots = readNumber(L"Screenshots", L"Enabled", 1) != 0;
     g_settings.notify      = readNumber(L"Screenshots", L"Notification", 1) != 0;
@@ -282,6 +296,7 @@ bool writeSettings() {
         ok = writeText(sectionOf(action), action.settingName, std::to_wstring(action.keybind)) && ok;
     }
     ok = writeText(L"Mixer", L"Enabled", yesNo(g_settings.mixer)) && ok;
+    ok = writeText(L"ColorPicker", L"Rgb", yesNo(g_settings.pickRgb)) && ok;
     ok = writeText(L"Menu", L"AccentColor", colorToText(g_settings.accentColor)) && ok;
     ok = writeText(L"Screenshots", L"Enabled", yesNo(g_settings.screenshots)) && ok;
     ok = writeText(L"Screenshots", L"Notification", yesNo(g_settings.notify)) && ok;
@@ -375,9 +390,17 @@ bool switchButtonWanted();
 void startLetters();
 void stopLetters();
 
+bool g_picking = false; // you are choosing a color: the next click is for that
+
 LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam) {
     if (code == HC_ACTION) {
         const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        if (g_picking && (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN)) {
+            const bool left = wParam == WM_LBUTTONDOWN;
+            (left ? g_leftSwallowed : g_rightSwallowed) = true;
+            PostMessageW(g_window, WM_PICKED, left, 0);
+            return 1;
+        }
         if (wParam == WM_MOUSEWHEEL && menuWheel(static_cast<short>(HIWORD(info->mouseData)))) return 1;
 
         if (wParam == WM_LBUTTONDOWN && menuClick(false)) {
@@ -386,6 +409,7 @@ LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam) {
         }
         if (wParam == WM_LBUTTONUP && g_leftSwallowed) {
             g_leftSwallowed = false;
+            PostMessageW(g_window, WM_RELEASED, 0, -1);
             return 1;
         }
         if (wParam == WM_RBUTTONDOWN && menuRightClick()) {
@@ -394,6 +418,7 @@ LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam) {
         }
         if (wParam == WM_RBUTTONUP && g_rightSwallowed) {
             g_rightSwallowed = false;
+            PostMessageW(g_window, WM_RELEASED, 0, -1);
             return 1;
         }
 
@@ -444,6 +469,7 @@ bool startMouseHook() {
 void stopMouseHook() {
     if (g_mouseHook) UnhookWindowsHookEx(g_mouseHook);
     g_mouseHook = nullptr;
+    g_leftSwallowed = g_rightSwallowed = false;
 }
 
 void unregisterAll() {
@@ -908,6 +934,12 @@ constexpr int COVER_SIZE = 72;
 HBITMAP currentCover(); // in the menu section; nullptr if there is none (yet)
 
 std::wstring g_fromPlaylist; // the name of the playlist you're in, or empty
+int g_liked = -1;            // do you like this song? 1 = yes, 0 = no, -1 = we don't know
+
+bool heartVisible();
+bool heartSelected();
+void drawHeart(HDC dc, const RECT& area, bool filled, COLORREF color);
+void fillRound(HDC dc, const RECT& area, int radius, COLORREF color);
 
 void drawSong(HDC dc) {
     static HFONT big = CreateFontW(-18, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
@@ -932,7 +964,13 @@ void drawSong(HDC dc) {
         SelectObject(picture, old);
         DeleteDC(picture);
     }
-    drawText(dc, big, white, g_song.title, {left, top, right, top + 24}, DT_LEFT);
+    const bool heart = heartVisible();
+    drawText(dc, big, white, g_song.title, {left, top, heart ? right - 28 : right, top + 24}, DT_LEFT);
+    if (heart) {
+        const RECT area = {right - 18, top + 4, right, top + 20};
+        if (heartSelected()) fillRound(dc, {area.left - 6, area.top - 5, area.right + 6, area.bottom + 6}, 6, RGB(60, 60, 60));
+        drawHeart(dc, area, g_liked == 1, g_liked == 1 ? accent : RGB(170, 170, 170));
+    }
     drawText(dc, small_, grey, g_song.artist, {left, artist, right, artist + 19}, DT_LEFT);
     if (from) drawText(dc, tiny, RGB(150, 150, 150), (L"From: " + g_fromPlaylist).c_str(), {left, 48, right, 65}, DT_LEFT);
     if (!g_song.playing) drawText(dc, small_, grey, L"Paused", {left, times, right, times + 20}, DT_CENTER);
@@ -2084,7 +2122,18 @@ struct QueuedSong {
     std::wstring title;
     std::wstring artist;
     std::string cover; // the web address of the album cover
+    std::string uri;   // like spotify:track:4aebBr4JAihzJQR0CiIZJv, or empty for a podcast
 };
+
+// Only real songs can be liked. The rest gives an empty text.
+std::string trackUri(const std::string& uri) {
+    const std::string start = "spotify:track:";
+    if (uri.size() <= start.size() || uri.compare(0, start.size(), start) != 0) return "";
+    for (char c : uri.substr(start.size())) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return "";
+    }
+    return uri;
+}
 
 QueuedSong readTrack(const Json& item) {
     const std::vector<Json>& artists = item["artists"].items;
@@ -2102,7 +2151,7 @@ QueuedSong readTrack(const Json& item) {
         cover = picture["url"].text;
         best = width;
     }
-    return {widen(item["name"].text), widen(artist), cover};
+    return {widen(item["name"].text), widen(artist), cover, trackUri(item["uri"].text)};
 }
 
 // The next songs, and in "current" the one that's playing according to Spotify.
@@ -2134,6 +2183,7 @@ std::string g_playRequest; // the playlist you clicked
 HANDLE g_queueWork = nullptr;
 std::atomic<bool> g_moreAllowed{true};   // false = you connected before CTools could show all playlists
 std::atomic<bool> g_justConnected{false}; // then get all playlists again, without waiting
+std::atomic<bool> g_likeAllowed{true};   // false = you connected before CTools could like songs
 std::atomic<int> g_playlistStatus{0};     // what Spotify answered about them: 200 = OK, 0 = not asked
 std::atomic<bool> g_loggingIn{false};
 
@@ -2144,7 +2194,36 @@ struct QueueResult {
     QueuedSong current;
     std::vector<QueuedSong> songs;
     std::wstring playlist; // the name of the one that is playing, or empty
+    int liked = -1;        // 1 = yes, 0 = no, -1 = we don't know
+    int likesDone = 0;     // how many of your likes this includes
+    bool toggled = false;  // your keybind has just changed it
+    bool likeFailed = false;
 };
+
+struct LikeRequest {
+    std::string uri;
+    bool like;
+};
+
+// These are protected by g_spotifyLock.
+std::vector<LikeRequest> g_likeRequests; // you clicked the heart
+int g_likesMade = 0;
+bool g_toggleLike = false;               // your keybind: first find out if you like it already
+std::wstring g_likeTitle;                // what Spotify's window said at that moment
+
+std::string libraryPath(const char* page, const std::string& uri) {
+    std::string path = std::string("/v1/me/library") + page + "?uris=";
+    for (char c : uri) path += c == ':' ? std::string("%3A") : std::string(1, c);
+    return path;
+}
+
+// Spotify's window is called "Artist - Song". Right after a skip, its website can
+// still be at the old song, and then you'd like the wrong one.
+bool isSong(const std::wstring& window, const std::wstring& title) {
+    const std::wstring end = L" - " + title;
+    if (window.find(L" - ") == std::wstring::npos) return true; // paused: it doesn't say
+    return window.size() >= end.size() && window.compare(window.size() - end.size(), end.size(), end) == 0;
+}
 
 constexpr size_t MAX_COVERS = 30; // how many we keep
 
@@ -2249,6 +2328,7 @@ std::string askToken(const std::string& body, int& status) {
     if (!root["refresh_token"].text.empty()) saveRefreshToken(root["refresh_token"].text);
     const std::string& allowed = root["scope"].text;
     g_moreAllowed = allowed.empty() || allowed.find("playlist-read-private") != std::string::npos;
+    g_likeAllowed = allowed.empty() || allowed.find("user-library-modify") != std::string::npos;
     return root["access_token"].text;
 }
 
@@ -2481,6 +2561,21 @@ HBITMAP downloadCover(const std::string& address) {
 
 // ---------- the thread that talks to Spotify ----------
 
+bool setLiked(SpotifySession& session, const std::string& uri, bool like) {
+    std::string answer;
+    int status = session.ask(like ? L"PUT" : L"DELETE", libraryPath("", uri), "", answer);
+    return status >= 200 && status < 300;
+}
+
+int askLiked(SpotifySession& session, const std::string& uri) {
+    std::string answer;
+    Json list;
+    if (uri.empty() || !g_likeAllowed) return -1;
+    if (session.ask(L"GET", libraryPath("/contains", uri), "", answer) != 200 ||
+        !JsonReader(answer).read(list) || list.items.size() != 1) return -1;
+    return list.items[0].text == "true" ? 1 : 0;
+}
+
 // The name of the playlist that is playing, or an empty text. "known" are the ones
 // we have a name of, and "asked" remembers the names of others.
 std::wstring playingFrom(SpotifySession& session, const std::vector<Playlist>& known, std::vector<Playlist>& asked) {
@@ -2520,7 +2615,17 @@ DWORD WINAPI queueThread(void*) {
         AcquireSRWLockExclusive(&g_spotifyLock);
         std::string play;
         play.swap(g_playRequest);
+        std::vector<LikeRequest> likes;
+        likes.swap(g_likeRequests);
+        const int likesDone = g_likesMade;
+        const bool toggle = g_toggleLike;
+        const std::wstring likeTitle = g_likeTitle;
+        g_toggleLike = false;
         ReleaseSRWLockExclusive(&g_spotifyLock);
+        bool likeFailed = false;
+        for (const LikeRequest& request : likes) {
+            if (!connected || !setLiked(session, request.uri, request.like)) likeFailed = true;
+        }
         if (!play.empty()) {
             if (connected) startPlaylist(session, play);
             SetEvent(g_queueWork); // now get its songs
@@ -2532,10 +2637,26 @@ DWORD WINAPI queueThread(void*) {
         if (connected && session.ask(L"GET", "/v1/me/player/queue", "", answer) == 200) {
             result->state = QueueState::Ready;
             result->songs = songsFromQueue(answer, result->current);
+            for (int i = 0; toggle && i < 4 && !isSong(likeTitle, result->current.title); i++) {
+                Sleep(700);
+                if (session.ask(L"GET", "/v1/me/player/queue", "", answer) == 200) result->songs = songsFromQueue(answer, result->current);
+            }
             result->playlist = playingFrom(session, shown, asked);
+            result->liked = askLiked(session, result->current.uri);
+            for (const LikeRequest& request : likes) { // Spotify may need a moment to know it
+                if (!likeFailed && request.uri == result->current.uri) result->liked = request.like;
+            }
+            if (toggle) {
+                result->toggled = result->liked >= 0 && setLiked(session, result->current.uri, result->liked == 0);
+                if (result->toggled) result->liked = result->liked == 0;
+                else likeFailed = true;
+            }
         } else {
             result->state = session.state;
+            likeFailed = likeFailed || toggle;
         }
+        result->likesDone = likesDone;
+        result->likeFailed = likeFailed;
         bool ready = result->state == QueueState::Ready;
         // Also the cover of the next song, so that it's already there when you skip.
         std::vector<std::string> wanted = {result->current.cover};
@@ -2696,7 +2817,7 @@ bool logIn(const std::string& client) {
         if (bind(server, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 && listen(server, 5) == 0) {
             std::string url = "https://accounts.spotify.com/authorize?response_type=code&client_id=" + client +
                               "&scope=user-read-playback-state%20user-read-currently-playing"
-                              "%20user-read-recently-played%20user-modify-playback-state"
+                              "%20user-read-recently-played%20user-modify-playback-state%20user-library-read%20user-library-modify"
                               "%20playlist-read-private%20playlist-read-collaborative&redirect_uri=" + REDIRECT +
                               "&code_challenge_method=S256&code_challenge=" + base64Url(hash, 32) + "&state=" + state;
             ShellExecuteW(nullptr, L"open", widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -3066,6 +3187,7 @@ constexpr int LIST_HEADING = 30;
 constexpr int MENU_MARGIN = 20;
 constexpr int ENTER_ID = 900;
 constexpr int MUTE_ID = 901; // space
+constexpr int ESCAPE_ID = 902;
 
 HWND g_lists = nullptr;
 HWND g_spotifyPanel = nullptr;
@@ -3087,12 +3209,25 @@ int g_playlistScroll = 0; // which playlist is at the top
 bool g_spotifyShown = false;
 POINT g_spotifyPlace = {}; // its top left corner
 
+// The heart belongs to the song that Spotify's website told us about.
+bool heartVisible() {
+    return g_spotifyShown && g_song.title[0] && !g_queueCurrent.uri.empty() && g_queueCurrent.title == g_song.title &&
+           (g_liked >= 0 || !g_likeAllowed);
+}
+
+bool heartSelected() { return g_panel == PANEL_HEART; }
+
+bool heartAt(int x, int y) {
+    return heartVisible() && x >= OVERLAY_WIDTH - 44 && x < OVERLAY_WIDTH - 6 && y >= 4 && y < 36;
+}
+
 int rowsIn(int panel) {
     switch (panel) {
     case PANEL_VOLUME:  return static_cast<int>(g_mixerRows.size());
     case PANEL_SEARCH:  return g_searchOn ? 1 : 0;
     case PANEL_FOLDERS: return static_cast<int>(g_folderRows.size());
     case PANEL_WINDOWS: return static_cast<int>(g_windowRows.size());
+    case PANEL_HEART:   return heartVisible() ? 1 : 0;
     case PANEL_PLAYLISTS: return g_spotifyShown ? static_cast<int>(g_playlists.size()) : 0;
     }
     return 0;
@@ -3334,7 +3469,8 @@ void showSpotify(int left, int top) {
 void showSpotifyInMenu() { showSpotify(g_mixerMonitor.left + MENU_MARGIN, menuTop()); }
 
 void stopUnusedHook() {
-    bool needed = g_mixerOpen || switchButtonWanted(); // are there keybinds with mouse buttons?
+    // Also until you let go: otherwise the program under the mouse gets half a click.
+    bool needed = g_mixerOpen || g_picking || g_leftSwallowed || g_rightSwallowed || switchButtonWanted(); // are there keybinds with mouse buttons?
     for (WORD keybind : g_mouseBinds) needed = needed || keybind != 0;
     if (!needed) stopMouseHook();
 }
@@ -3506,6 +3642,7 @@ void updateHover() {
         inside = true;
         row = playlistAt(y);
         if (row >= 0) panel = PANEL_PLAYLISTS;
+        else if (heartAt(mouse.x - g_spotifyPlace.x, y)) { panel = PANEL_HEART; row = 0; }
     }
     if (row >= rowsIn(panel)) panel = row = -1;
     if (inside) g_mixerUsedAt = GetTickCount64(); // stays open while you point at it
@@ -3530,9 +3667,11 @@ void overlayTick() {
     bool inside = GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING) &&
                   x >= 0 && x < SPOTIFY_WIDTH && y >= 0 && y < spotifyHeight();
     if (inside) SetTimer(g_window, OVERLAY_TIMER, OVERLAY_TIME, nullptr); // stays while you point at it
-    if (inside) row = playlistAt(y);
+    int panel = -1;
+    if (inside && heartAt(x, y)) { panel = PANEL_HEART; row = 0; }
+    else if (inside && (row = playlistAt(y)) >= 0) panel = PANEL_PLAYLISTS;
     if (row >= 0) startMouseHook(); // to get clicks and scrolling
-    g_mousePanel = row >= 0 ? PANEL_PLAYLISTS : -1;
+    g_mousePanel = panel;
     g_ctrlSelected = false;
     g_mouseRow = row;
     selectRow(g_mousePanel, row);
@@ -3582,6 +3721,7 @@ void toggleMute() {
 bool menuWheel(int delta) {
     if (!g_mixerOpen && (!g_spotifyShown || g_mousePanel != PANEL_PLAYLISTS)) return false;
     if (g_row < 0 || g_row >= rowsIn(g_panel)) return false;
+    if (g_panel == PANEL_HEART && !g_ctrlSelected) return false; // nothing to scroll there
     g_mixerUsedAt = GetTickCount64();
     g_wheelRest += delta;
     int steps = g_wheelRest / WHEEL_DELTA;
@@ -3653,6 +3793,37 @@ void removeKey(int row) {
     redrawMenu();
 }
 
+void notify(const wchar_t* title, const std::wstring& text);
+
+// Likes the current song, or takes the like away.
+void toggleLike() {
+    AcquireSRWLockShared(&g_spotifyLock);
+    const bool connected = !g_refreshToken.empty();
+    ReleaseSRWLockShared(&g_spotifyLock);
+    if (!connected || !g_likeAllowed) {
+        notify(L"Connect Spotify", connected ? L"Click Connect in the CTools settings once more to like songs."
+                                             : L"Click Connect in the CTools settings to like songs.");
+        return;
+    }
+    const bool known = heartVisible();
+    if (known) g_liked = g_liked != 1; // show it right away
+    wchar_t title[300] = L"";
+    HWND spotify = findSpotify();
+    if (spotify) GetWindowTextW(spotify, title, ARRAYSIZE(title));
+
+    AcquireSRWLockExclusive(&g_spotifyLock);
+    if (known) {
+        g_likeRequests.push_back({g_queueCurrent.uri, g_liked == 1});
+        g_likesMade++;
+    } else {
+        g_toggleLike = true; // the thread looks up the song first
+        g_likeTitle = title;
+    }
+    ReleaseSRWLockExclusive(&g_spotifyLock);
+    SetEvent(g_queueWork);
+    if (g_spotifyShown) InvalidateRect(g_spotifyPanel, nullptr, FALSE);
+}
+
 void openRow(int panel, int row) {
     if ((!g_mixerOpen && !g_spotifyShown) || row < 0 || row >= rowsIn(panel)) return;
     if (panel == PANEL_FOLDERS) {
@@ -3668,6 +3839,10 @@ void openRow(int panel, int row) {
         closeMenu();
         showChosenPlaylist(screen); // so you see which song it starts with
         return;
+    } else if (panel == PANEL_HEART) {
+        g_mixerUsedAt = GetTickCount64();
+        toggleLike();
+        return; // the menu stays open
     } else {
         return;
     }
@@ -3757,7 +3932,14 @@ void newSong(const Song& song) {
 void queueArrived(const QueueResult& result) {
     g_queueState = result.state;
     g_queue = result.songs;
+    // Skip an answer from before your last click: the heart would jump back.
+    if (result.likesDone == g_likesMade) g_liked = result.liked;
+    else if (result.current.uri != g_queueCurrent.uri) g_liked = -1;
     g_queueCurrent = result.current;
+    if (result.likeFailed) notify(L"Spotify", L"That like didn't work. Try again.");
+    else if (result.toggled && !g_spotifyShown) {
+        notify(result.liked == 1 ? L"Added to your Liked Songs" : L"Removed from your Liked Songs", result.current.title);
+    }
     g_fromPlaylist = result.playlist;
     // Just after a skip, Spotify's website can still be at the old song.
     if (g_spotifyShown && g_song.title[0] && result.state == QueueState::Ready &&
@@ -3846,7 +4028,7 @@ void run(Command command) {
 
     HWND spotify = findSpotify();
     if (!spotify) {
-        if (command != Command::Stop) openSpotify(command); // nothing to stop
+        if (command != Command::Stop && command != Command::Like) openSpotify(command); // nothing to stop
         return;
     }
 
@@ -3857,9 +4039,11 @@ void run(Command command) {
     case Command::Stop:     setPlaying(spotify, false); break;
     case Command::Next:     sendToSpotify(spotify, APPCOMMAND_MEDIA_NEXTTRACK); break;
     case Command::Previous: sendToSpotify(spotify, APPCOMMAND_MEDIA_PREVIOUSTRACK); break;
+    case Command::Like:     toggleLike(); break;
     case Command::Mixer:
     case Command::Swap:
-    case Command::Hold:     break; // not for Spotify
+    case Command::Hold:
+    case Command::Pick:     break; // not for Spotify
     }
 }
 
@@ -4194,6 +4378,142 @@ LRESULT CALLBACK keyBoxProc(HWND box, UINT message, WPARAM wParam, LPARAM lParam
     return CallWindowProcW(g_editProc, box, message, wParam, lParam);
 }
 
+// ---------- color picker ----------
+
+// Your keybind shows a magnifier next to the mouse. A click copies the color in
+// the middle of it.
+
+constexpr int PICK_PIXELS = 11; // how many pixels it shows next to each other
+constexpr int PICK_ZOOM = 13;   // how big each of them is
+constexpr int PICK_MARGIN = 12;
+constexpr int PICK_WIDTH = PICK_PIXELS * PICK_ZOOM + 2 * PICK_MARGIN;
+constexpr int PICK_HEIGHT = PICK_WIDTH + 28;
+
+HWND g_picker = nullptr;
+HDC g_pickPixels = nullptr; // a copy of the screen around the mouse
+COLORREF g_pickColor = 0;
+bool g_pickDone = false;    // copied: it still shows that for a moment
+
+bool copyText(const std::wstring& text);
+bool startMouseHook();
+
+// Windows pretends that a screen with 125% or 150% scaling has fewer pixels, unless
+// you ask for the real ones. This does that for as long as it exists.
+struct RealPixels {
+    HANDLE (WINAPI* setAwareness)(HANDLE) = nullptr;
+    HANDLE before = nullptr;
+    RealPixels() {
+        if (loadFunction(LoadLibraryW(L"user32.dll"), "SetThreadDpiAwarenessContext", setAwareness)) {
+            before = setAwareness(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4)));
+        }
+    }
+    ~RealPixels() {
+        if (before) setAwareness(before);
+    }
+};
+
+std::wstring colorCode(COLORREF color, bool rgb) {
+    if (!rgb) return L"#" + colorToText(color);
+    return L"rgb(" + std::to_wstring(GetRValue(color)) + L", " + std::to_wstring(GetGValue(color)) + L", " +
+           std::to_wstring(GetBValue(color)) + L")";
+}
+
+void drawPicker(HDC dc) {
+    fill(dc, {0, 0, PICK_WIDTH, PICK_HEIGHT}, RGB(24, 24, 24));
+    SetBkMode(dc, TRANSPARENT);
+    const int size = PICK_PIXELS * PICK_ZOOM, middle = PICK_MARGIN + PICK_PIXELS / 2 * PICK_ZOOM;
+    SetStretchBltMode(dc, COLORONCOLOR);
+    StretchBlt(dc, PICK_MARGIN, PICK_MARGIN, size, size, g_pickPixels, 0, 0, PICK_PIXELS, PICK_PIXELS, SRCCOPY);
+    // A white and a black square, so that you can see it on every color.
+    fill(dc, {middle - 2, middle - 2, middle + PICK_ZOOM + 2, middle + PICK_ZOOM + 2}, RGB(0, 0, 0));
+    fill(dc, {middle - 1, middle - 1, middle + PICK_ZOOM + 1, middle + PICK_ZOOM + 1}, RGB(255, 255, 255));
+    fill(dc, {middle, middle, middle + PICK_ZOOM, middle + PICK_ZOOM}, g_pickColor);
+
+    const int top = PICK_MARGIN + size + 8;
+    fill(dc, {PICK_MARGIN, top, PICK_MARGIN + 20, top + 20}, g_pickColor);
+    drawText(dc, menuFont(true), RGB(255, 255, 255),
+             g_pickDone ? L"Copied" : colorCode(g_pickColor, g_settings.pickRgb).c_str(),
+             {PICK_MARGIN + 28, top, PICK_WIDTH, top + 20}, DT_LEFT | DT_VCENTER);
+}
+
+LRESULT CALLBACK pickerProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_PAINT) {
+        paintWindow(window, PICK_WIDTH, PICK_HEIGHT, drawPicker);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+void createPicker(HINSTANCE instance) {
+    RealPixels real; // the window keeps this
+    g_picker = createTopWindow(instance, L"CToolsPicker", pickerProc, PICK_WIDTH, PICK_HEIGHT);
+}
+
+void closePicker() {
+    if (!g_picking && !g_pickDone) return;
+    KillTimer(g_window, PICK_TIMER);
+    UnregisterHotKey(g_window, ESCAPE_ID);
+    g_picking = g_pickDone = false;
+    ShowWindow(g_picker, SW_HIDE);
+    stopUnusedHook();
+}
+
+// Every 15 ms: follows the mouse and looks at the pixels around it.
+void pickTick() {
+    if (!g_picking) { // it has shown "Copied" long enough
+        closePicker();
+        return;
+    }
+    RealPixels real;
+    POINT mouse = {};
+    GetCursorPos(&mouse);
+    HDC screen = GetDC(nullptr);
+    if (!g_pickPixels) {
+        g_pickPixels = CreateCompatibleDC(screen);
+        SelectObject(g_pickPixels, CreateCompatibleBitmap(screen, PICK_PIXELS, PICK_PIXELS));
+    }
+    const int half = PICK_PIXELS / 2;
+    BitBlt(g_pickPixels, 0, 0, PICK_PIXELS, PICK_PIXELS, screen, mouse.x - half, mouse.y - half, SRCCOPY);
+    ReleaseDC(nullptr, screen);
+    g_pickColor = GetPixel(g_pickPixels, half, half) & 0xFFFFFF;
+
+    // Next to the mouse, but always completely on the same screen.
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    GetMonitorInfoW(MonitorFromPoint(mouse, MONITOR_DEFAULTTONEAREST), &info);
+    int left = mouse.x + 24, top = mouse.y + 24;
+    if (left + PICK_WIDTH > info.rcMonitor.right) left = mouse.x - 24 - PICK_WIDTH;
+    if (top + PICK_HEIGHT > info.rcMonitor.bottom) top = mouse.y - 24 - PICK_HEIGHT;
+    SetWindowPos(g_picker, HWND_TOPMOST, left, top, PICK_WIDTH, PICK_HEIGHT, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_picker, nullptr, FALSE);
+}
+
+void startPicking() {
+    closePicker(); // it can still say "Copied"
+    if (!g_picker || !startMouseHook()) return;
+    closeMenu();
+    g_picking = true;
+    RegisterHotKey(g_window, ESCAPE_ID, MOD_NOREPEAT, VK_ESCAPE);
+    pickTick();
+    SetTimer(g_window, PICK_TIMER, 15, nullptr);
+}
+
+// You clicked: copies the color that the magnifier shows.
+void finishPicking() {
+    if (!g_picking) return;
+    if (!copyText(colorCode(g_pickColor, g_settings.pickRgb))) {
+        closePicker();
+        notify(L"Color picker", L"The color couldn't be copied. Try again.");
+        return;
+    }
+    g_picking = false; // so your next click is normal again
+    g_pickDone = true;
+    UnregisterHotKey(g_window, ESCAPE_ID);
+    InvalidateRect(g_picker, nullptr, FALSE);
+    SetTimer(g_window, PICK_TIMER, 900, nullptr);
+}
+
 // ---------- updates ----------
 
 // CTools looks at the newest release on its own GitHub page. If that is newer, it
@@ -4313,7 +4633,7 @@ void startUpdates() {
 
 // You aren't doing anything with CTools now, so you won't notice that it restarts.
 bool isQuiet() {
-    return !IsWindowVisible(g_window) && !g_mixerOpen && !g_overlayActive && !g_swapping && !g_loggingIn && !g_opening;
+    return !IsWindowVisible(g_window) && !g_mixerOpen && !g_overlayActive && !g_swapping && !g_loggingIn && !g_opening && !g_picking;
 }
 
 bool hasChanges();
@@ -4378,7 +4698,7 @@ void updateClicked() {
 // Windows draws old-fashioned buttons for a program like this, so we draw our own.
 
 constexpr int SETTINGS_WIDTH = 680;
-constexpr int SETTINGS_HEIGHT = 500;
+constexpr int SETTINGS_HEIGHT = 535;
 constexpr int HEADER = 64;
 constexpr int SIDEBAR = 160;
 constexpr COLORREF DARK = RGB(24, 24, 24);       // the background
@@ -4390,10 +4710,11 @@ constexpr int PAGE_ALWAYS = -1; // on every page
 constexpr int PAGE_SPOTIFY = 0;
 constexpr int PAGE_MENU = 1;
 constexpr int PAGE_SCREENSHOTS = 2;
-constexpr int PAGE_GENERAL = 3;
-constexpr int PAGE_COUNT = 4;
+constexpr int PAGE_TOOLS = 3;
+constexpr int PAGE_GENERAL = 4;
+constexpr int PAGE_COUNT = 5;
 
-enum class Look { Label, Hint, Field, Toggle, Button, MainButton, Tab };
+enum class Look { Label, Hint, Field, Toggle, Button, MainButton, Choice, Tab };
 
 struct Control {
     HWND window;
@@ -4406,6 +4727,7 @@ std::vector<Control> g_controls;
 int g_page = PAGE_SPOTIFY;
 
 HWND g_startupCheck, g_updatesCheck, g_spotifyCheck, g_overlayCheck, g_overlayMoreCheck, g_mixerCheck, g_screenshotsCheck, g_notifyCheck;
+HWND g_hexChoice, g_rgbChoice;
 HWND g_folderBox;
 HWND g_colorExample;
 COLORREF g_chosenColor = 0; // what the settings window shows, not saved yet
@@ -4474,6 +4796,29 @@ void fillRound(HDC dc, const RECT& area, int radius, COLORREF color) {
     graphics.FillPath(&brush, &path);
 }
 
+// A heart as wide as the area: filled if you like the song, otherwise only a line.
+void drawHeart(HDC dc, const RECT& area, bool filled, COLORREF color) {
+    using Gdiplus::REAL;
+    const REAL x = static_cast<REAL>(area.left), y = static_cast<REAL>(area.top);
+    const REAL w = static_cast<REAL>(area.right - area.left - 1), h = static_cast<REAL>(area.bottom - area.top - 1);
+    Gdiplus::GraphicsPath path;
+    path.AddBezier(x + w * 0.5f, y + h * 0.27f, x + w * 0.38f, y - h * 0.05f, x, y - h * 0.02f, x, y + h * 0.34f);
+    path.AddBezier(x, y + h * 0.34f, x, y + h * 0.62f, x + w * 0.3f, y + h * 0.8f, x + w * 0.5f, y + h);
+    path.AddBezier(x + w * 0.5f, y + h, x + w * 0.7f, y + h * 0.8f, x + w, y + h * 0.62f, x + w, y + h * 0.34f);
+    path.AddBezier(x + w, y + h * 0.34f, x + w, y - h * 0.02f, x + w * 0.62f, y - h * 0.05f, x + w * 0.5f, y + h * 0.27f);
+    path.CloseFigure();
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    const Gdiplus::Color paint(GetRValue(color), GetGValue(color), GetBValue(color));
+    if (filled) {
+        Gdiplus::SolidBrush brush(paint);
+        graphics.FillPath(&brush, &path);
+    } else {
+        Gdiplus::Pen pen(paint, 1.6f);
+        graphics.DrawPath(&pen, &path);
+    }
+}
+
 // Black or white, whichever is easier to read on this color.
 COLORREF textOn(COLORREF color) {
     int brightness = (GetRValue(color) * 299 + GetGValue(color) * 587 + GetBValue(color) * 114) / 1000;
@@ -4530,12 +4875,13 @@ void drawControl(const DRAWITEMSTRUCT& item) {
                  {area.left + 18, area.top, area.right, area.bottom}, DT_LEFT | DT_VCENTER);
         return;
     }
-    COLORREF color = control->look == Look::MainButton ? accent : BUTTON_COLOR;
+    const bool colored = control->look == Look::MainButton || (control->look == Look::Choice && control->on);
+    COLORREF color = colored ? accent : BUTTON_COLOR;
     if (disabled) color = FIELD_COLOR;
     else if (pressed) color = RGB(GetRValue(color) * 3 / 4, GetGValue(color) * 3 / 4, GetBValue(color) * 3 / 4);
     fillRound(item.hDC, area, 6, focus ? RGB(200, 200, 200) : color);
     if (focus) fillRound(item.hDC, {area.left + 1, area.top + 1, area.right - 1, area.bottom - 1}, 5, color);
-    drawText(item.hDC, settingsFont(15, control->look == Look::MainButton),
+    drawText(item.hDC, settingsFont(15, colored),
              disabled ? RGB(130, 130, 130) : textOn(color), text, area, DT_CENTER | DT_VCENTER);
 }
 
@@ -4566,8 +4912,10 @@ void showSpotifyStatus() {
     AcquireSRWLockShared(&g_spotifyLock);
     bool connected = !g_refreshToken.empty();
     ReleaseSRWLockShared(&g_spotifyLock);
-    SetWindowTextW(g_spotifyText, connected ? L"Next songs and playlists: connected. Your Client ID:"
-                                            : L"Next songs and playlists: not connected. Click Connect to start.");
+    SetWindowTextW(g_spotifyText, connected && !(g_likeAllowed && g_moreAllowed)
+                                      ? L"Connected, but click Connect once more to like songs and see all playlists."
+                                  : connected ? L"Next songs, playlists and likes: connected. Your Client ID:"
+                                            : L"Next songs, playlists and likes: not connected. Click Connect to start.");
 }
 
 // The search bar needs Everything, so say it if you don't have it.
@@ -4583,6 +4931,7 @@ void showEverythingStatus() {
 
 void showSettings() {
     closeMenu();
+    closePicker();
     showPage(PAGE_SPOTIFY);
     // Switch the keybinds off meanwhile, so you can press the same keys again.
     unregisterAll();
@@ -4597,6 +4946,8 @@ void showSettings() {
     InvalidateRect(g_colorExample, nullptr, TRUE);
     setCheck(g_screenshotsCheck, g_settings.screenshots);
     setCheck(g_notifyCheck, g_settings.notify);
+    setCheck(g_hexChoice, !g_settings.pickRgb);
+    setCheck(g_rgbChoice, g_settings.pickRgb);
     SetWindowTextW(g_folderBox, g_settings.folder.c_str());
     SetWindowTextW(g_clientBox, widen(g_clientId).c_str());
     enableChoices();
@@ -4717,7 +5068,7 @@ bool checkKeybinds(const WORD (&chosen)[ACTION_COUNT], const Settings& settings)
     bool anySpotify = false;
     for (int i = 0; i < ACTION_COUNT; i++) {
         if (chosen[i] == 0) continue; // empty box: this action gets no keybind
-        if (i < MIXER_ACTION) anySpotify = true;
+        if (i < MIXER_ACTION || i == LIKE_ACTION) anySpotify = true;
         if (i == HOLD_ACTION && (HIBYTE(chosen[i]) & (HOTKEYF_CONTROL | HOTKEYF_SHIFT | HOTKEYF_ALT))) {
             warnAbout(i, L"use one key or mouse button, without Ctrl, Shift or Alt.");
             return false;
@@ -4731,7 +5082,7 @@ bool checkKeybinds(const WORD (&chosen)[ACTION_COUNT], const Settings& settings)
         }
         for (int j = 0; j < i; j++) {
             // A mouse button can do both: its action happens when you let go without a letter.
-            if (i == HOLD_ACTION && isMouseButton(LOBYTE(chosen[i]))) continue;
+            if ((i == HOLD_ACTION || j == HOLD_ACTION) && isMouseButton(LOBYTE(chosen[i]))) continue;
             if (chosen[j] == chosen[i]) {
                 warnAbout(i, L"you already use that keybind for something else.");
                 return false;
@@ -4765,6 +5116,7 @@ Settings readChoices() {
     changed.accentColor = g_chosenColor;
     changed.screenshots = isChecked(g_screenshotsCheck);
     changed.notify      = isChecked(g_notifyCheck);
+    changed.pickRgb     = isChecked(g_rgbChoice);
     wchar_t folder[MAX_PATH] = L"";
     GetWindowTextW(g_folderBox, folder, MAX_PATH);
     changed.folder = folder;
@@ -4780,7 +5132,7 @@ bool hasChanges() {
     bool same = now.startup == old.startup && now.updates == old.updates && now.spotify == old.spotify &&
                 now.overlay == old.overlay && now.overlayMore == old.overlayMore && now.mixer == old.mixer &&
                 now.accentColor == old.accentColor && now.screenshots == old.screenshots &&
-                now.notify == old.notify && now.folder == old.folder && widen(g_clientId) == client;
+                now.notify == old.notify && now.pickRgb == old.pickRgb && now.folder == old.folder && widen(g_clientId) == client;
     for (const Action& action : g_actions) same = same && action.chosen == action.keybind;
     return !same;
 }
@@ -4864,18 +5216,19 @@ void createControls(HWND window) {
 
     g_updateButton = add(Look::Button, L"Check for updates", 212, 18, 150, 30, ID_UPDATE);
     g_updateText = add(Look::Hint, L"", 374, 17, 290, 34, 0);
-    const wchar_t* pages[PAGE_COUNT] = {L"Spotify", L"Menu", L"Screenshots", L"General"};
+    const wchar_t* pages[PAGE_COUNT] = {L"Spotify", L"Menu", L"Screenshots", L"Tools", L"General"};
     for (int i = 0; i < PAGE_COUNT; i++) add(Look::Tab, pages[i], 12, HEADER + 16 + i * 40, SIDEBAR - 24, 34, ID_TAB + i);
 
     page = PAGE_SPOTIFY;
     g_spotifyCheck = add(Look::Toggle, L"Use the Spotify keybinds", LEFT, 78, WIDE, 30, ID_TOGGLE);
     add(Look::Hint, L"Click a box, then press a key or mouse button.", LEFT, 110, WIDE, 18, 0);
     for (int i = 0; i < MIXER_ACTION; i++) addKeyBox(i, g_actions[i].label, 134 + i * 35);
-    g_overlayCheck = add(Look::Toggle, L"Show the song when you skip or pause", LEFT, 314, WIDE, 30, ID_TOGGLE);
-    g_overlayMoreCheck = add(Look::Toggle, L"Also show the next songs and playlists", LEFT, 346, WIDE, 30, ID_TOGGLE);
-    g_spotifyText = add(Look::Hint, L"", LEFT, 384, WIDE, 18, 0);
-    g_clientBox = add(Look::Field, L"", LEFT, 404, 356, 30, 0);
-    add(Look::Button, L"Connect", 550, 404, 106, 30, ID_CONNECT);
+    addKeyBox(LIKE_ACTION, g_actions[LIKE_ACTION].label, 309);
+    g_overlayCheck = add(Look::Toggle, L"Show the song when you skip or pause", LEFT, 349, WIDE, 30, ID_TOGGLE);
+    g_overlayMoreCheck = add(Look::Toggle, L"Also show the next songs and playlists", LEFT, 381, WIDE, 30, ID_TOGGLE);
+    g_spotifyText = add(Look::Hint, L"", LEFT, 419, WIDE, 18, 0);
+    g_clientBox = add(Look::Field, L"", LEFT, 439, 356, 30, 0);
+    add(Look::Button, L"Connect", 550, 439, 106, 30, ID_CONNECT);
 
     page = PAGE_MENU;
     g_mixerCheck = add(Look::Toggle, L"Use the CTools menu", LEFT, 78, WIDE, 30, ID_TOGGLE);
@@ -4883,15 +5236,13 @@ void createControls(HWND window) {
     addKeyBox(MIXER_ACTION, L"Open / close", 134);
     addKeyBox(HOLD_ACTION, g_actions[HOLD_ACTION].label, 169);
     add(Look::Hint, L"Hold that button and press a letter to open a program.", LEFT, 202, WIDE, 18, 0);
-    addKeyBox(SWAP_ACTION, g_actions[SWAP_ACTION].label, 230);
-    add(Look::Hint, L"Swaps everything on your two monitors.", LEFT, 263, WIDE, 18, 0);
-    add(Look::Label, L"Accent color", LEFT, 298, 130, 20, 0);
-    g_colorExample = add(Look::Label, L"Bars and headings", MIDDLE + 10, 298, 238, 20, 0);
-    add(Look::Button, L"Change", LAST, 293, 80, 30, ID_COLOR);
-    add(Look::Label, L"Search bar", LEFT, 344, WIDE, 20, 0);
-    g_everythingText = add(Look::Hint, L"", LEFT, 366, WIDE, 18, 0);
-    g_everythingButton = add(Look::Button, L"Download Everything", LEFT, 392, 170, 30, ID_EVERYTHING);
-    g_recheckButton = add(Look::Button, L"Check again", 364, 392, 110, 30, ID_RECHECK);
+    add(Look::Label, L"Accent color", LEFT, 245, 130, 20, 0);
+    g_colorExample = add(Look::Label, L"Bars and headings", MIDDLE + 10, 245, 238, 20, 0);
+    add(Look::Button, L"Change", LAST, 240, 80, 30, ID_COLOR);
+    add(Look::Label, L"Search bar", LEFT, 300, WIDE, 20, 0);
+    g_everythingText = add(Look::Hint, L"", LEFT, 322, WIDE, 18, 0);
+    g_everythingButton = add(Look::Button, L"Download Everything", LEFT, 348, 170, 30, ID_EVERYTHING);
+    g_recheckButton = add(Look::Button, L"Check again", 364, 348, 110, 30, ID_RECHECK);
 
     page = PAGE_SCREENSHOTS;
     g_screenshotsCheck = add(Look::Toggle, L"Save screenshots automatically", LEFT, 78, WIDE, 30, ID_TOGGLE);
@@ -4901,6 +5252,15 @@ void createControls(HWND window) {
     add(Look::Button, L"Browse...", 550, 180, 106, 30, ID_BROWSE);
     add(Look::Button, L"Open folder", LEFT, 222, 120, 30, ID_OPEN_FOLDER);
 
+    page = PAGE_TOOLS;
+    addKeyBox(PICK_ACTION, g_actions[PICK_ACTION].label, 80);
+    add(Look::Hint, L"Press it, then click a color on your screen to copy it. Right-click or Escape stops.", LEFT, 113, WIDE, 18, 0);
+    add(Look::Label, L"Copy it as", LEFT, 147, 130, 20, 0);
+    g_hexChoice = add(Look::Choice, L"#1ED760", MIDDLE, 142, 110, 30, ID_HEX);
+    g_rgbChoice = add(Look::Choice, L"rgb(30, 215, 96)", 436, 142, 150, 30, ID_RGB);
+    addKeyBox(SWAP_ACTION, g_actions[SWAP_ACTION].label, 206);
+    add(Look::Hint, L"Swaps everything on your two monitors.", LEFT, 239, WIDE, 18, 0);
+
     page = PAGE_GENERAL;
     g_startupCheck = add(Look::Toggle, L"Start together with Windows", LEFT, 78, WIDE, 30, ID_TOGGLE);
     g_updatesCheck = add(Look::Toggle, L"Install updates automatically", LEFT, 110, WIDE, 30, ID_TOGGLE);
@@ -4909,8 +5269,8 @@ void createControls(HWND window) {
     add(Look::Button, L"Open settings folder", 344, 176, 170, 30, ID_OPEN_SETTINGS);
 
     page = PAGE_ALWAYS;
-    add(Look::Button, L"Cancel", 466, 454, 90, 32, ID_CANCEL);
-    add(Look::MainButton, L"Save", 566, 454, 90, 32, ID_SAVE);
+    add(Look::Button, L"Cancel", 466, 489, 90, 32, ID_CANCEL);
+    add(Look::MainButton, L"Save", 566, 489, 90, 32, ID_SAVE);
 }
 
 // ---------- window messages ----------
@@ -4930,6 +5290,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         int index = static_cast<int>(wParam);
         if (index == ENTER_ID) {
             openRow(g_panel, g_row);
+            return 0;
+        }
+        if (index == ESCAPE_ID) {
+            closePicker();
             return 0;
         }
         if (index == MUTE_ID) {
@@ -4955,6 +5319,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             swapScreens();
             return 0;
         }
+        if (index == PICK_ACTION) {
+            if (g_picking) closePicker(); // the same keybind stops it again
+            else startPicking();
+            return 0;
+        }
         g_actions[index].pending++;
         // With Ctrl or Alt still down, Spotify could see "Ctrl+Play" and ignore
         // it. So check every 10 ms and send the command once they are released.
@@ -4972,6 +5341,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             SetEvent(g_queueWork);
         }
         else if (wParam == MIXER_TIMER) menuTick();
+        else if (wParam == PICK_TIMER) pickTick();
         else if (wParam == UPDATE_TIMER) {
             if (isQuiet()) startNewVersion();
         }
@@ -5001,6 +5371,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
 
     case WM_RELEASED: { // wParam is the mouse button, lParam the index of its action
+        if (wParam == 0) { // left or right: maybe that was the last thing to wait for
+            stopUnusedHook();
+            return 0;
+        }
         bool switched = wParam == g_holdKey && g_letterUsed;
         if (wParam == g_holdKey) {
             if (!g_swallowed[g_holdKey]) stopLetters();
@@ -5016,6 +5390,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         delete data;
         return 0;
     }
+
+    case WM_PICKED:
+        if (wParam) finishPicking();
+        else closePicker();
+        return 0;
 
     case WM_REMOVE_KEY:
         removeKey(static_cast<int>(wParam));
@@ -5106,6 +5485,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             break;
         case ID_UPDATE:     updateClicked(); break;
         case ID_EVERYTHING: openLink(L"https://www.voidtools.com/downloads/"); break;
+        case ID_HEX:
+        case ID_RGB:
+            setCheck(g_hexChoice, LOWORD(wParam) == ID_HEX);
+            setCheck(g_rgbChoice, LOWORD(wParam) == ID_RGB);
+            break;
         case ID_RECHECK:    showEverythingStatus(); break;
         case ID_OPEN_SETTINGS: openLink(SETTINGS_FOLDER); break;
         case ID_GITHUB:     openLink(GITHUB_PAGE); break;
@@ -5338,6 +5722,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR commandLine, int) {
     loadSpotifyLogin();
     createMenu(instance);
     createSearch(instance);
+    createPicker(instance);
 
     if (firstRun) showSettings();
     else activateKeybinds();
